@@ -18,7 +18,7 @@ HINTS = {
              "Ctrl+Click: stop here  |  Double-click: type m/s",
     'KEY': "Drag: move  |  Wheel: shift in time (Shift: 5)  |  G / R / S  |  "
            "Shift+Click: add to selection  |  Double-click: go to frame  |  X: delete",
-    'HANDLE': "Drag: direction and speed  |  hold Alt while dragging: this side only",
+    'HANDLE': "Drag: bend the path and set its speed  |  hold Alt while dragging: this side only",
     'DOT': "Drag along the path: retime this frame, same shape  |  Ctrl+Click: add key  |  "
            "Double-click: go to frame",
     'SEG': "Ctrl+Click: add key  |  Right-click: timing",
@@ -253,6 +253,12 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 if i is None:
                     continue
                 if kind == 'HANDLE':
+                    # A frame dot clearly closer to the cursor beats the handle.
+                    if cfg.show_dots:
+                        j = near(lay.dots, m, 7 * u)
+                        if j is not None and np.hypot(*(lay.dots[j] - m)) + 2 * u < \
+                                np.hypot(*(pts[i] - m)) and self.span(lay, lay.data.dot_f[j]):
+                            continue
                     return ('HANDLE', ti, *lay.handles[i][:2])
                 if kind == 'DOT' and self.span(lay, lay.data.dot_f[i]) is None:
                     continue
@@ -357,7 +363,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         elif kind == 'HANDLE':
             i, side = hit[2], hit[3]
             f = float(lay.data.keys[i])
-            hp = next(h[2] for h in lay.data.handles if h[:2] == (i, side))
+            hp = next(h[3] for h in lay.handles if h[:2] == (i, side))
             self.begin(context, v, 'HANDLE', target=t, frame=f, side=side, depth=hp,
                        origin=Vector(lay.data.key_p[i]))
         elif kind in {'DOT', 'SEG'}:

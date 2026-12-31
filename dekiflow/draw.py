@@ -203,7 +203,7 @@ class PathData:
                 for f, a, b in zip(k, inn, out)]
 
     def _handles(self, target):
-        """[(key index, side, world position)] for every Bezier side."""
+        """[(key index, side, world position)] for every side that can bend."""
         n, own = len(self.all_keys), target.owner
         base = np.tile(np.array(own.location, float), (n, 1))
         off = np.zeros((2, n, 3))
@@ -217,7 +217,12 @@ class PathData:
             kps.foreach_get("handle_left", hl)
             kps.foreach_get("handle_right", hr)
             co, hl, hr = co.reshape(-1, 2), hl.reshape(-1, 2), hr.reshape(-1, 2)
-            is_b = np.array([k.interpolation == 'BEZIER' for k in kps])
+            line = np.array([k.interpolation == 'LINEAR' for k in kps])
+            is_b = line | np.array([k.interpolation == 'BEZIER' for k in kps])
+            # A straight stretch behaves like handles one third of the way along.
+            third = np.diff(co[:, 1]) / 3
+            hr[:-1, 1] = np.where(line[:-1], co[:-1, 1] + third, hr[:-1, 1])
+            hl[1:, 1] = np.where(line[:-1], co[1:, 1] - third, hl[1:, 1])
             base[:, ax] = [fc.evaluate(f) for f in self.all_keys.tolist()]
             idx = np.clip(np.searchsorted(self.all_keys, co[:, 0] - 5e-3), 0, n - 1)
             off[0, idx, ax] = hl[:, 1] - co[:, 1]
@@ -263,14 +268,11 @@ class Layout:
         self.path = project(region, rv3d, data.pos)
         self.dots = project(region, rv3d, data.dot_p)
         self.keys = project(region, rv3d, data.key_p)
-        # Only selected keys show handles: elsewhere they would cover the frame dots.
-        self.handles = []
-        if cfg.show_handles and data.handles:
-            hp = project(region, rv3d, [h[2] for h in data.handles])
-            self.handles = [(i, side, p) for (i, side, _w), p in zip(data.handles, hp)
-                            if data.keys[i] in data.sel
-                            and np.isfinite(p).all() and np.isfinite(self.keys[i]).all()
-                            and np.hypot(*(p - self.keys[i])) > 9 * scale()]
+        # Selected keys show handles, and so do both ends of the path. Showing them all
+        # would cover the frame dots.
+        self.handles = []            # (key index, side, pixel, world, is stub)
+        if cfg.show_handles:
+            self._place_handles(region, rv3d)
         self.labels = []
         if cfg.show_labels:
             unit, u = core.speed_unit(scene), scale()
@@ -289,6 +291,45 @@ class Layout:
                     continue            # crowded view: keep the picture readable
                 used.append(rect)
                 self.labels.append((i, rect, s))
+
+    def _place_handles(self, region, rv3d):
+        d, u = self.data, scale()
+        world = {(i, side): p for i, side, p in d.handles}
+        for (i, side), p in world.items():
+            k = d.keys[i]
+            if not (k in d.sel or k == d.all_keys[0] or k == d.all_keys[-1]):
+                continue
+            key, o = d.key_p[i], self.keys[i]
+            px = project(region, rv3d, [p])[0]
+            if not (np.isfinite(o).all() and np.isfinite(px).all()):
+                continue
+            stub = bool(np.linalg.norm(p - key) < 1e-5)
+            if stub:
+                # No length: the object stands still here. Offer a grip where the path leaves.
+                j, back = (i + 1, 'IN') if side == 'OUT' else (i - 1, 'OUT')
+                if not 0 <= j < len(d.keys):
+                    continue
+                aim = world.get((j, back), d.key_p[j]) - key
+                if np.linalg.norm(aim) < 1e-5:
+                    aim = d.key_p[j] - key
+                reach = np.linalg.norm(aim)
+                if reach < 1e-5:
+                    continue
+                probe = project(region, rv3d, [key + aim * 0.01])[0]
+                per = np.hypot(*(probe - o)) / 0.01          # pixels for the whole aim
+                if not np.isfinite(per) or per < 1e-3:
+                    continue
+                # Sit between two frame dots rather than on top of one.
+                tries = key + aim * np.minimum(np.arange(36, 60, 3) * u / per, 0.6)[:, None]
+                at = project(region, rv3d, tries)
+                dots = self.dots[np.isfinite(self.dots).all(1)]
+                n = 3
+                if len(dots) and np.isfinite(at).all():
+                    n = int(np.hypot(*(at[:, None] - dots[None]).transpose(2, 0, 1))
+                            .min(1).round(1).argmax())
+                p, px = tries[n], at[n]
+            if np.isfinite(px).all() and np.hypot(*(px - o)) > 9 * u:
+                self.handles.append((i, side, px, p, stub))
 
     def _valley(self, frame, p, reach):
         """True where the path rises on every side of a key, so a label above would hide it."""
@@ -474,12 +515,14 @@ def draw_2d():
             sh.circles([p], 7 * u, (1, 1, 1, 0.3))
             sh.circles([p], 4.5 * u, (1, 1, 1, 1))
         if S.editing:
-            for i, side, p in lay.handles:
+            for i, side, p, _w, stub in lay.handles:
                 hot = on == 'HANDLE' and hover[2:4] == (i, side)
                 col = H_IN if side == 'IN' else H_OUT
-                sh.line((lay.keys[i], p), 1.4 * u, (*col[:3], 0.75))
-                sh.circles([p], (6.5 if hot else 4.6) * u, INK)
-                sh.circles([p], (5 if hot else 3.4) * u, col)
+                sh.line((lay.keys[i], p), 1.4 * u, (*col[:3], 0.35 if stub else 0.75))
+                sh.circles([p], (7.5 if hot else 6.2) * u, INK)
+                sh.circles([p], (6 if hot else 4.8) * u, col)
+                if stub and not hot:                   # hollow: nothing bends here yet
+                    sh.circles([p], 2.2 * u, INK)
         for i, p in enumerate(lay.keys):
             sel = d.keys[i] in d.sel
             hot = on == 'KEY' and hover[2] == i
