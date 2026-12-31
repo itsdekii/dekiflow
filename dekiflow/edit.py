@@ -14,11 +14,11 @@ from .state import S, redraw
 IDLE = ("Drag keys, handles, dots or the m/s labels  |  Ctrl+Click path: add key  |  "
         "Right-click path: timing  |  E: ease pad  |  Esc: finish")
 HINTS = {
-    'LABEL': "Drag up/down: speed  |  Shift: fine  |  hold Alt while dragging: outgoing only  |  "
+    'LABEL': "Drag up/down: speed  |  Shift: fine  |  Alt+Drag: outgoing side only  |  "
              "Ctrl+Click: stop here  |  Double-click: type m/s",
     'KEY': "Drag: move  |  Wheel: shift in time (Shift: 5)  |  G / R / S  |  "
            "Shift+Click: add to selection  |  Double-click: go to frame  |  X: delete",
-    'HANDLE': "Drag: bend the path and set its speed  |  hold Alt while dragging: this side only",
+    'HANDLE': "Drag: bend the path and set its speed  |  Alt+Drag: this side only",
     'DOT': "Drag along the path: retime this frame, same shape  |  Ctrl+Click: add key  |  "
            "Double-click: go to frame",
     'SEG': "Ctrl+Click: add key  |  Right-click: timing",
@@ -133,6 +133,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         self.press = None
         self.last_click = (0.0, 0, 0)
         self.wheel_dirty = False
+        self.alt = False
         self.view = None
         self.mode = context.mode
         context.window_manager.modal_handler_add(self)
@@ -144,12 +145,14 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             self.cancel_drag(context)
         self.flush_wheel(context)
         S.editing = S.dragging = False
+        S.grip = None
         S.hover = S.box = S.typing = S.axis = S.mouse = None
         redraw()
         return {'FINISHED'}
 
     def cancel(self, context):
         S.editing = S.dragging = False
+        S.grip = None
 
     def modal(self, context, event):
         try:
@@ -159,7 +162,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             import traceback
             traceback.print_exc()
             self.drag = None
-            S.dragging = False
+            S.dragging, S.grip = False, None
             self.report({'WARNING'}, f"Dekiflow stopped: {ex}")
             return self.finish(context)
 
@@ -169,6 +172,8 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         if event.type in {'TIMER', 'TIMER_REPORT', 'NONE', 'WINDOW_DEACTIVATE',
                           'INBETWEEN_MOUSEMOVE'}:
             return {'PASS_THROUGH'}
+        if event.type in {'LEFT_ALT', 'RIGHT_ALT'}:
+            self.alt = event.value == 'PRESS'
         if event.type not in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'LEFT_SHIFT', 'RIGHT_SHIFT'}:
             self.flush_wheel(context)
         if self.drag:
@@ -199,6 +204,12 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             return {'PASS_THROUGH'}
         if event.type == 'LEFTMOUSE':
             return self.on_click(context, event, v)
+        if event.type == 'MIDDLEMOUSE' and self.alt_click(context, event):
+            hit = self.pick(context, v)
+            if hit and hit[0] in {'HANDLE', 'LABEL'}:
+                return self.on_click(context, event, v)
+            self.alt = False             # orbiting may swallow the key release
+            return {'PASS_THROUGH'}
         if event.type == 'RIGHTMOUSE':
             hit = self.pick(context, v)
             seg = self.hit_segment(hit)
@@ -210,6 +221,12 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
             return self.on_wheel(context, event, v)
         return self.on_key(context, event, v)
+
+    def alt_click(self, context, event):
+        """With Emulate 3 Button Mouse, Blender reports Alt+Click as the middle button."""
+        inp = context.preferences.inputs
+        return inp.use_mouse_emulate_3_button and (self.alt or event.alt) and \
+            getattr(inp, "mouse_emulate_3_button_modifier", 'ALT') == 'ALT'
 
     # -------------------------------------------------------------- picking
 
@@ -359,13 +376,15 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 redraw()
                 return {'RUNNING_MODAL'}
             self.begin(context, v, 'SPEED', target=t, frame=f, v0=pair[-1],
-                       avg=lay.data.avg, unit=unit)
+                       avg=lay.data.avg, unit=unit, **self.held(event))
         elif kind == 'HANDLE':
             i, side = hit[2], hit[3]
             f = float(lay.data.keys[i])
-            hp = next(h[3] for h in lay.handles if h[:2] == (i, side))
+            _i, _s, _px, hp, _stub, zoom = next(h for h in lay.handles if h[:2] == (i, side))
+            S.grip = (t.id, i, side, zoom)
             self.begin(context, v, 'HANDLE', target=t, frame=f, side=side, depth=hp,
-                       origin=Vector(lay.data.key_p[i]))
+                       origin=Vector(lay.data.key_p[i]), key_px=lay.keys[i], zoom=zoom,
+                       **self.held(event))
         elif kind in {'DOT', 'SEG'}:
             f = lay.data.dot_f[hit[2]] if kind == 'DOT' else \
                 self.frame_under(lay, v.m, 1e6, hit[2], hit[3])
@@ -388,6 +407,12 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             self.apply_pad(context)
             self.commit(context, "Dekiflow: Ease")
         return {'RUNNING_MODAL'}
+
+    @staticmethod
+    def held(event):
+        """Alt at the press counts for the whole drag, whichever button Blender reports."""
+        mid = event.type == 'MIDDLEMOUSE'
+        return {'button': event.type, 'single': mid or event.alt}
 
     def add_key(self, context, lay, f):
         f = float(round(f))
@@ -561,7 +586,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
     def begin(self, context, v, kind, **kw):
         d = self.drag = {'kind': kind, 'm0': v.m, 'view': v, 'moved': False, 'num': "",
                          'axis': None, 'confirm': False, 'click': None, 'fine': np.zeros(2),
-                         'last': v.m, **kw}
+                         'last': v.m, 'button': 'LEFTMOUSE', 'single': False, **kw}
         lays = self.layouts(context, v)
         if kind in {'MOVE', 'ROTATE', 'SCALE'}:
             d['targets'] = [(lay.target, sorted(lay.target.selected())) for lay in lays
@@ -586,7 +611,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         self.end_drag()
 
     def end_drag(self):
-        self.drag, S.dragging, S.axis = None, False, None
+        self.drag, S.dragging, S.axis, S.grip = None, False, None, None
         S.path_cache.clear()
         redraw()
 
@@ -599,7 +624,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             S.message = "Cancelled"
             self.cancel_drag(context)
             return {'RUNNING_MODAL'}
-        done = (event.type == 'LEFTMOUSE' and event.value == ('PRESS' if d['confirm']
+        done = (event.type == d['button'] and event.value == ('PRESS' if d['confirm']
                                                               else 'RELEASE')) or \
                (d['confirm'] and event.value == 'PRESS' and
                 event.type in {'RET', 'NUMPAD_ENTER', 'SPACE'})
@@ -654,6 +679,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         for t, snap in d['base']:
             core.restore(t, snap)
         m = d['m0'] + d['fine']
+        single = d['single'] or event.alt
         if kind == 'SPEED':
             dy = d['fine'][1] / draw.scale()
             v0, avg = d['v0'], max(d['avg'], 1e-6)
@@ -661,15 +687,17 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 max(v0 + avg * dy * 0.01, 0.0)
             if sp < avg * 0.01:
                 sp = 0.0
-            core.set_speed(d['target'], d['frame'], sp, 'OUT' if event.alt else 'BOTH')
-            S.message = f"{sp * d['unit']:.2f} m/s" + ("  (outgoing)" if event.alt else "")
+            core.set_speed(d['target'], d['frame'], sp, 'OUT' if single else 'BOTH')
+            S.message = f"{sp * d['unit']:.2f} m/s" + ("  (outgoing)" if single else "")
         elif kind == 'HANDLE':
             t = d['target']
             depth = Vector(d['depth'])
-            move = v.at_depth(m, depth) - v.at_depth(d['m0'], depth)
+            a, b = (d['key_px'] + draw.stretch(p - d['key_px'], d['zoom'], back=True)
+                    for p in (d['m0'], m))
+            move = v.at_depth(b, depth) - v.at_depth(a, depth)
             off = t.matrix().to_3x3().inverted_safe() @ (depth + move - d['origin'])
-            core.set_handle(t, d['frame'], d['side'], off, single=event.alt)
-            S.message = "This side only" if event.alt else "Hold Alt to move this side only"
+            core.set_handle(t, d['frame'], d['side'], off, single=single)
+            S.message = "This side only" if single else "Alt: this side only"
         elif kind == 'SLIDE':
             t, (f0, f1) = d['target'], d['span']
             f = self.frame_under(d['lay'], m, 1e9, f0, f1)

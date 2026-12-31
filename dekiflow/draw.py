@@ -260,6 +260,23 @@ def key_label(pair, unit):
     return f"{fmt_speed(a, unit)} > {fmt_speed(b, unit)} m/s"
 
 
+def stretch(v, zoom, back=False):
+    """Handle offset in pixels -> where its grip is shown, and back again.
+
+    Between keys that are close together handles are only a few pixels long. They are
+    magnified up to a comfortable length; past that they grow one to one.
+    """
+    n = float(np.hypot(*v))
+    if zoom <= 1 or n < 1e-9:
+        return v
+    top = 150 * scale()
+    if back:
+        m = n / zoom if n <= top else n - top + top / zoom
+    else:
+        m = n * zoom if n * zoom <= top else n - top / zoom + top
+    return v * (m / n)
+
+
 class Layout:
     """Screen positions of one path in one region. Used for drawing and for picking."""
 
@@ -270,9 +287,6 @@ class Layout:
         self.keys = project(region, rv3d, data.key_p)
         # Selected keys show handles, and so do both ends of the path. Showing them all
         # would cover the frame dots.
-        self.handles = []            # (key index, side, pixel, world, is stub)
-        if cfg.show_handles:
-            self._place_handles(region, rv3d)
         self.labels = []
         if cfg.show_labels:
             unit, u = core.speed_unit(scene), scale()
@@ -291,6 +305,28 @@ class Layout:
                     continue            # crowded view: keep the picture readable
                 used.append(rect)
                 self.labels.append((i, rect, s))
+        self.handles = []            # (key index, side, pixel, world, is stub, zoom)
+        if cfg.show_handles:
+            self._place_handles(region, rv3d)
+
+    def _zoom(self, i, side):
+        """How much to magnify a handle so that keys close together stay editable."""
+        held = S.grip
+        if held and held[:3] == (self.target.id, i, side):
+            return held[3]                       # steady while it is being dragged
+        j = i + 1 if side == 'OUT' else i - 1
+        if not 0 <= j < len(self.keys):
+            return 1.0
+        gap = np.hypot(*(self.keys[j] - self.keys[i]))
+        return min(max(105 * scale() / max(gap, 1e-3), 1.0), 60.0) if np.isfinite(gap) else 1.0
+
+    def _covered(self, p):
+        """True where a key, another handle or a speed label would hide a grip."""
+        u = scale()
+        taken = list(self.keys) + [h[2] for h in self.handles]
+        return any(np.hypot(*(p - q)) < 15 * u for q in taken) or \
+            any(r[0] - 5 * u < p[0] < r[2] + 5 * u and r[1] - 5 * u < p[1] < r[3] + 5 * u
+                for _i, r, _s in self.labels)
 
     def _place_handles(self, region, rv3d):
         d, u = self.data, scale()
@@ -303,7 +339,8 @@ class Layout:
             px = project(region, rv3d, [p])[0]
             if not (np.isfinite(o).all() and np.isfinite(px).all()):
                 continue
-            stub = bool(np.linalg.norm(p - key) < 1e-5)
+            z = self._zoom(i, side)
+            stub = bool(np.linalg.norm(p - key) < 1e-5) or np.hypot(*(px - o)) * z < 9 * u
             if stub:
                 # No length: the object stands still here. Offer a grip where the path leaves.
                 j, back = (i + 1, 'IN') if side == 'OUT' else (i - 1, 'OUT')
@@ -316,20 +353,29 @@ class Layout:
                 if reach < 1e-5:
                     continue
                 probe = project(region, rv3d, [key + aim * 0.01])[0]
-                per = np.hypot(*(probe - o)) / 0.01          # pixels for the whole aim
+                per = np.hypot(*(probe - o)) / 0.01 * z      # pixels for the whole aim
                 if not np.isfinite(per) or per < 1e-3:
                     continue
                 # Sit between two frame dots rather than on top of one.
                 tries = key + aim * np.minimum(np.arange(36, 60, 3) * u / per, 0.6)[:, None]
-                at = project(region, rv3d, tries)
+                at = np.array([o + stretch(q - o, z) for q in project(region, rv3d, tries)])
                 dots = self.dots[np.isfinite(self.dots).all(1)]
                 n = 3
                 if len(dots) and np.isfinite(at).all():
                     n = int(np.hypot(*(at[:, None] - dots[None]).transpose(2, 0, 1))
                             .min(1).round(1).argmax())
                 p, px = tries[n], at[n]
+            elif z > 1:
+                true = px
+                for k in (1.0,) if S.grip else (1.0, 1.35, 1.7, 2.1):
+                    px = o + stretch(true - o, z * k)
+                    if not self._covered(px):
+                        z *= k
+                        break
+                else:
+                    px = o + stretch(true - o, z)
             if np.isfinite(px).all() and np.hypot(*(px - o)) > 9 * u:
-                self.handles.append((i, side, px, p, stub))
+                self.handles.append((i, side, px, p, stub, z))
 
     def _valley(self, frame, p, reach):
         """True where the path rises on every side of a key, so a label above would hide it."""
@@ -517,7 +563,7 @@ def draw_2d():
             sh.circles([p], 7 * u, (1, 1, 1, 0.3))
             sh.circles([p], 4.5 * u, (1, 1, 1, 1))
         if S.editing:
-            for i, side, p, _w, stub in lay.handles:
+            for i, side, p, _w, stub, _z in lay.handles:
                 hot = on == 'HANDLE' and hover[2:4] == (i, side)
                 col = H_IN if side == 'IN' else H_OUT
                 sh.line((lay.keys[i], p), 1.4 * u, (*col[:3], 0.35 if stub else 0.75))

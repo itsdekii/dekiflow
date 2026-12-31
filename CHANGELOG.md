@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2 - 2026-12-31
+
+- `Alt`+drag a handle or a speed label to change one side only, also with *Emulate 3 Button Mouse* turned on. Pressing `Alt` during the drag still works
+- Handles between keys that sit close together on screen are magnified, so there is no need to zoom in
+
 ## 1.2.1 - 2026-12-30
 
 - With several bones or objects selected, only the active one is shown and edited. Switch to *All Selected* at the top of the panel to work on them together

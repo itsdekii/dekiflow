@@ -39,10 +39,10 @@ While **Edit Path** is on. The bar at the bottom of the viewport always shows wh
 
 | On | Do this |
 |---|---|
-| **Speed label** | Drag up or down: faster or slower · `Shift`: fine · hold `Alt` while dragging: outgoing side only · `Ctrl`+click: stop there · double-click: type m/s |
+| **Speed label** | Drag up or down: faster or slower · `Shift`: fine · `Alt`+drag: outgoing side only · `Ctrl`+click: stop there · double-click: type m/s |
 | **Key** (diamond) | Drag: move · wheel: shift in time (`Shift`: 5 frames) · `Shift`+click: add to selection · double-click: go to frame |
 | **X / Y / Z arrows** | Move the selected key along one axis |
-| **Handle** (both ends and selected keys) | Drag: bend the path and set its speed · hold `Alt` while dragging: one side only |
+| **Handle** (both ends and selected keys) | Drag: bend the path and set its speed · `Alt`+drag: one side only |
 | **Frame dot** | Drag along the path: retime that frame, same shape · `Ctrl`+click: add a key · double-click: go to frame |
 | **Path** | Right-click: timing menu · `Ctrl`+click: add a key |
 | **Empty space** | Drag: box select · click another animated object: switch to it |

@@ -17,6 +17,7 @@ class State:
         self.menu_seg = None     # (target id, f0, f1) under the timing pie
         self.axis = None         # axis lock being drawn: (origin, direction)
         self.dragging = False
+        self.grip = None         # handle being dragged: (target id, key index, side, zoom)
         self.pad_open = False
         self.pad_ease = [0.42, 0.0, 0.58, 1.0]
         self.path_cache = {}

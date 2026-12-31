@@ -26,10 +26,10 @@ Con **Edit Path** activo. La barra de abajo del viewport siempre muestra qué ha
 
 | Sobre | Qué hacer |
 |---|---|
-| **Etiqueta m/s** | Arrastrar arriba o abajo: más rápido o más lento · `Shift`: fino · `Alt` durante el arrastre: solo la salida · `Ctrl`+clic: frenar ahí · doble clic: escribir el valor |
+| **Etiqueta m/s** | Arrastrar arriba o abajo: más rápido o más lento · `Shift`: fino · `Alt`+arrastrar: solo la salida · `Ctrl`+clic: frenar ahí · doble clic: escribir el valor |
 | **Key** (rombo) | Arrastrar: mover · rueda: cambiar de frame (`Shift`: 5) · `Shift`+clic: sumar a la selección · doble clic: ir al frame |
 | **Flechas X / Y / Z** | Mover la key seleccionada sobre un eje |
-| **Handle** (las dos puntas y la key seleccionada) | Arrastrar: curva el recorrido y cambia la velocidad · `Alt` durante el arrastre: un solo lado |
+| **Handle** (las dos puntas y la key seleccionada) | Arrastrar: curva el recorrido y cambia la velocidad · `Alt`+arrastrar: un solo lado |
 | **Punto de frame** | Arrastrar por el recorrido: cambia el timing, no la forma · `Ctrl`+clic: key nueva · doble clic: ir al frame |
 | **Recorrido** | Clic derecho: menú de timing · `Ctrl`+clic: key nueva |
 | **Vacío** | Arrastrar: selección por caja · clic en otro objeto animado: pasar a ese |
