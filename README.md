@@ -30,7 +30,7 @@ A short tour opens the first time, in English or Spanish. The **?** button in th
 
 | | |
 |---|---|
-| **See the speed**<br>Blue is slow, green is the average of the path, red is fast. Each dot is one frame, every key shows its m/s, and a live graph sits in the corner. | **Ease Pad**<br>Press `E` and shape the timing of the selected keys on a curve inside the viewport.<br><img src="docs/ease-pad.png" alt="The Ease Pad and speed graph over a bouncing ball" width="400"> |
+| **See the speed**<br>Blue is slow, green is the average of the path, red is fast. Each dot is one frame, every key shows its m/s, and a live graph sits in the corner.<br><img src="docs/speed.png" alt="A path colored by speed with its speed graph" width="400"> | **Ease Pad**<br>Press `E` and shape the timing of the selected keys on a curve inside the viewport.<br><img src="docs/ease-pad.png" alt="The Ease Pad and speed graph over a bouncing ball" width="400"> |
 | **Timing menu**<br>Right-click any stretch of the path to ease it, even it out or turn it into a gravity arc.<br><img src="docs/timing-menu.png" alt="Pie menu with timing options over the path" width="400"> | **Rigs too**<br>Edit pose bones, see speed-colored ghosts of the character, and trace the real arc of FK bones.<br><img src="docs/rig.png" alt="Ghosts and a traced arc on an armature" width="400"> |
 
 ## Controls
