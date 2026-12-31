@@ -21,6 +21,9 @@ def _style(_self, _context):
 class DekiflowSettings(PropertyGroup):
     enabled: BoolProperty(name="Motion Path", default=False, update=_redraw,
                           description="Draw the motion of the selection in the viewport")
+    scope: EnumProperty(name="Paths", default='ACTIVE', update=_redraw, items=[
+        ('ACTIVE', "Active", "Show and edit only the active object or bone"),
+        ('SELECTED', "All Selected", "Show and edit every selected object or bone together")])
     color_mode: EnumProperty(name="Color", update=_redraw, items=[
         ('SPEED', "Speed", "Blue is slow, green is this path's average, red is twice as fast"),
         ('SINGLE', "Single", "One colour")])
@@ -97,6 +100,13 @@ class DEKIFLOW_PT_main(_Panel, Panel):
             else:
                 box.label(text="Select something with", icon='INFO')
                 box.label(text="location keys")
+        cfg = context.scene.dekiflow
+        many = len(context.selected_pose_bones or ()) if context.mode == 'POSE' else \
+            len(context.selected_objects)
+        if many > 1 and ts:
+            lay.row().prop(cfg, "scope", expand=True)
+            if cfg.scope == 'ACTIVE':
+                lay.label(text=ts[0].label, icon='BONE_DATA' if ts[0].bone else 'OBJECT_DATA')
         row = lay.row()
         row.scale_y = 1.7
         row.alert = S.editing

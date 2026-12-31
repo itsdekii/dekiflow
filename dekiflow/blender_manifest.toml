@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "dekiflow"
-version = "1.2.0"
+version = "1.2.1"
 name = "Dekiflow"
 tagline = "Shape motion and timing directly on the path in 3D"
 maintainer = "deki"

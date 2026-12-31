@@ -287,7 +287,7 @@ class Layout:
                 rect = (x0, y0, x0 + w, y0 + 19 * u)
                 clash = any(rect[0] < r[2] and rect[2] > r[0] and rect[1] < r[3]
                             and rect[3] > r[1] for r in used)
-                if clash and data.keys[i] not in data.sel:
+                if clash and not (len(data.sel) == 1 and data.keys[i] in data.sel):
                     continue            # crowded view: keep the picture readable
                 used.append(rect)
                 self.labels.append((i, rect, s))
@@ -434,9 +434,11 @@ def _config(context):
 
 def build(context, region, rv3d, cfg):
     out = []
-    for t in core.gather(context)[:24]:
-        out.append(Layout(t, path_data(t, context.scene, cfg), region, rv3d, cfg,
-                          context.scene))
+    for n, t in enumerate(core.gather(context)[:24]):
+        data = path_data(t, context.scene, cfg)
+        if n and data.length < 1e-4:
+            continue                         # keyed but never moves: only a pile of diamonds
+        out.append(Layout(t, data, region, rv3d, cfg, context.scene))
     return out
 
 

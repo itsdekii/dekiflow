@@ -280,20 +280,38 @@ class Target:
             o.update_tag(refresh={'TIME'})
 
 
-def gather(context):
-    """Selected targets, active one first."""
-    out = []
-    active = context.active_object
+def gather_all(context, first_only=False):
+    """Selected targets that have location keys, active one first."""
+    active, out, keyed = context.active_object, [], {}
+
+    def has_keys(owner, path):
+        name = owner.name
+        if name not in keyed:                # one pass per action, however many bones
+            keyed[name] = {fc.data_path for fc in bag(owner) or ()
+                           if fc.data_path.endswith("location") and len(fc.keyframe_points)}
+        return path in keyed[name]
     if context.mode == 'POSE':
-        bones = list(context.selected_pose_bones or [])
         ab = context.active_pose_bone
-        bones.sort(key=lambda b: b != ab)
-        out = [Target(b.id_data.name, b.name) for b in bones]
+        bones = sorted(context.selected_pose_bones or [], key=lambda b: b != ab)
+        for b in bones:
+            if has_keys(b.id_data, b.path_from_id("location")):
+                out.append(Target(b.id_data.name, b.name))
+                if first_only:
+                    break
     elif context.mode == 'OBJECT':
         objs = [o for o in context.view_layer.objects if o.select_get()]
-        objs.sort(key=lambda o: o != active)
-        out = [Target(o.name) for o in objs]
-    return [t for t in out if t.has_keys()]
+        for o in sorted(objs, key=lambda o: o != active):
+            if has_keys(o, "location"):
+                out.append(Target(o.name))
+                if first_only:
+                    break
+    return out
+
+
+def gather(context):
+    """The targets being shown and edited: the active one, or all selected if asked for."""
+    cfg = getattr(context.scene, "dekiflow", None)
+    return gather_all(context, first_only=cfg is None or cfg.scope == 'ACTIVE')
 
 
 # ---------------------------------------------------------------- snapshots

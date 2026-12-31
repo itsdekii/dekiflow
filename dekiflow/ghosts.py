@@ -139,7 +139,7 @@ def bake(context, cfg):
             jobs.setdefault(o.name, ([m.name for m in meshes], t.bone))
     trace = []
     if cfg.trace and context.mode == 'POSE':
-        moving = {t.id for t in core.gather(context)}
+        moving = {t.id for t in core.gather_all(context)}
         trace = [(b.id_data.name, b.name) for b in context.selected_pose_bones or []
                  if (b.id_data.name, b.name) not in moving][:12]
     if not jobs and not trace:

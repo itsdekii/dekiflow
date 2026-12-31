@@ -48,6 +48,7 @@ Con **Edit Path** activo. La barra de abajo del viewport siempre muestra qué ha
 
 ## Para tener en cuenta
 
+- Con varias cosas seleccionadas, se muestra y edita solo la activa. Elegí **All Selected** arriba del panel para trabajar con todas juntas.
 - Se editan keys de **Location**. Constraints e IK no se resuelven.
 - **Update Rig Ghosts** recorre los frames: se pierden las poses sin keyframe, igual que al cambiar de frame. Mientras se vean ghosts de rig o trazos, también pasa después de cada edición; se apaga en **Update After Edits**.
 - Si el padre está animado, el recorrido se dibuja según su posición en el frame actual.

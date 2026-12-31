@@ -414,10 +414,10 @@ class DEKIFLOW_OT_face(_Tool, Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(core.gather(context))
+        return context.mode == 'OBJECT' and bool(core.gather_all(context))
 
     def execute(self, context):
-        objs = [t.obj for t in core.gather(context) if t.editable()]
+        objs = [t.obj for t in core.gather_all(context) if t.editable()]
         on = [o for o in objs if FACE_PROP in o]
         if on:
             for o in on:

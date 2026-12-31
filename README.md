@@ -63,6 +63,7 @@ The ease library is also in the sidebar of the Graph Editor, where it works on a
 
 ## Good to know
 
+- With several things selected, only the active one is shown and edited. Pick **All Selected** at the top of the panel to work on them together.
 - Dekiflow edits **Location** keys. Constraints and IK are not solved for you.
 - **Update Rig Ghosts** steps through the frame range, so poses you have not keyed are lost, just like when you change frame. While rig ghosts or traces are showing, this also happens after each edit unless you turn off **Update After Edits**.
 - If the parent is animated, the path is drawn relative to where the parent is on the current frame.
