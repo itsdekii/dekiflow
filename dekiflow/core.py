@@ -1,0 +1,801 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Curve maths. No drawing, no UI.
+
+A stretch between two location keys is a cubic Bezier in (time, x, y, z). When the
+three channels share the same handle *times*, the xyz part (the shape) and the time
+part (the timing) are independent: moving handle times changes speed and leaves the
+path untouched, exactly. Everything here is built on that.
+"""
+import math
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+
+EPS = 1e-3
+# Shortest handle when sliding a frame, as a fraction of the stretch. Shorter ones make the speed spike at the key.
+LIMITS = (0.05, 0.95)
+AUTO = {'AUTO', 'AUTO_CLAMPED', 'VECTOR'}
+
+
+# ------------------------------------------------------------------ f-curves
+
+def bag(idb, create=False):
+    """The F-curve collection used by a data-block, on legacy and layered actions."""
+    ad = idb.animation_data
+    if not ad or not ad.action:
+        return None
+    act = ad.action
+    if hasattr(act, "layers") and (act.is_action_layered or not hasattr(act, "fcurves")):
+        handle = ad.action_slot_handle
+        for layer in act.layers:
+            for strip in layer.strips:
+                for cb in strip.channelbags:
+                    if cb.slot_handle == handle:
+                        return cb.fcurves
+        return None
+    return act.fcurves
+
+
+def find_fc(coll, path, index):
+    for fc in coll or ():
+        if fc.array_index == index and fc.data_path == path:
+            return fc
+    return None
+
+
+def key_frames(fc):
+    n = len(fc.keyframe_points)
+    a = np.empty(n * 2, dtype=np.float32)
+    fc.keyframe_points.foreach_get("co", a)
+    return a[::2].astype(np.float64)
+
+
+def kp_index(fc, frame):
+    if fc is None or not len(fc.keyframe_points):
+        return -1
+    f = key_frames(fc)
+    i = int(np.argmin(np.abs(f - frame)))
+    return i if abs(f[i] - frame) < EPS * 5 else -1
+
+
+def kp_at(fc, frame):
+    i = kp_index(fc, frame)
+    return fc.keyframe_points[i] if i >= 0 else None
+
+
+def smooth_type(kp):
+    """ALIGNED if both sides have the same slope, otherwise FREE."""
+    c, l, r = kp.co, kp.handle_left, kp.handle_right
+    ldx, rdx = c.x - l.x, r.x - c.x
+    ok = False
+    if ldx > 1e-5 and rdx > 1e-5:
+        a, b = (c.y - l.y) / ldx, (r.y - c.y) / rdx
+        ok = abs(a - b) <= 1e-3 * max(abs(a), abs(b), 1e-3)
+    t = 'ALIGNED' if ok else 'FREE'
+    lc, rc = l.copy(), r.copy()
+    kp.handle_left_type = t
+    kp.handle_right_type = t
+    kp.handle_left, kp.handle_right = lc, rc
+
+
+def freeze(kp):
+    if kp.handle_left_type in AUTO or kp.handle_right_type in AUTO:
+        smooth_type(kp)
+
+
+def split_insert(fc, frame):
+    """Insert a key without changing the curve (de Casteljau)."""
+    kps = fc.keyframe_points
+    n = len(kps)
+    val = fc.evaluate(frame)
+    fr = key_frames(fc)
+    i = int(np.searchsorted(fr, frame))
+    inside = 0 < i < n
+    interp = kps[i - 1].interpolation if inside else (kps[0].interpolation if n else 'BEZIER')
+    pts = None
+    if inside and interp == 'BEZIER':
+        freeze(kps[i - 1])
+        freeze(kps[i])
+        a, b = kps[i - 1], kps[i]
+        p = [Vector(a.co), Vector(a.handle_right), Vector(b.handle_left), Vector(b.co)]
+        clamp_handles(p)
+        lo, hi = 0.0, 1.0
+        for _ in range(50):
+            u = (lo + hi) / 2
+            x = bez(p[0].x, p[1].x, p[2].x, p[3].x, u)
+            lo, hi = (u, hi) if x < frame else (lo, u)
+        q0, q1, q2 = (p[j].lerp(p[j + 1], u) for j in range(3))
+        r0, r1 = q0.lerp(q1, u), q1.lerp(q2, u)
+        pts = (q0, r0, r0.lerp(r1, u), r1, q2)
+    kp = kps.insert(frame, val, options={'FAST'})
+    kp.interpolation = interp
+    j = kp_index(fc, frame)
+    if pts:
+        a, m, b = kps[j - 1], kps[j], kps[j + 1]
+        a.handle_right, b.handle_left = pts[0], pts[4]
+        m.handle_left_type = m.handle_right_type = 'FREE'
+        m.co = (frame, pts[2].y)
+        m.handle_left, m.handle_right = pts[1], pts[3]
+        smooth_type(m)
+    else:
+        m = kps[j]
+        gaps = [abs(kps[k].co.x - frame) for k in (j - 1, j + 1) if 0 <= k < len(kps)]
+        d = min(gaps) / 3 if gaps else 1.0
+        m.handle_left_type = m.handle_right_type = 'AUTO_CLAMPED' if not inside else 'FREE'
+        m.handle_left, m.handle_right = (frame - d, val), (frame + d, val)
+    fc.update()
+    return kp_at(fc, frame)
+
+
+def bez(a, b, c, d, u):
+    v = 1 - u
+    return v * v * v * a + 3 * v * v * u * b + 3 * v * u * u * c + u * u * u * d
+
+
+def clamp_handles(p):
+    """Blender shortens handles that overlap in time; do the same."""
+    T = p[3].x - p[0].x
+    l1, l2 = abs(p[1].x - p[0].x), abs(p[3].x - p[2].x)
+    if l1 + l2 > T and l1 + l2 > 0:
+        k = T / (l1 + l2)
+        p[1] = p[0] + (p[1] - p[0]) * k
+        p[2] = p[3] + (p[2] - p[3]) * k
+
+
+# ------------------------------------------------------------------- targets
+
+class Target:
+    """An object or pose bone, held by name so undo cannot leave dangling pointers."""
+    __slots__ = ("obj_name", "bone")
+
+    def __init__(self, obj_name, bone=""):
+        self.obj_name, self.bone = obj_name, bone
+
+    @property
+    def id(self):
+        return (self.obj_name, self.bone)
+
+    @property
+    def label(self):
+        return self.bone or self.obj_name
+
+    @property
+    def obj(self):
+        return bpy.data.objects.get(self.obj_name)
+
+    @property
+    def owner(self):
+        o = self.obj
+        return o.pose.bones.get(self.bone) if (o and self.bone and o.pose) else o
+
+    def path(self, prop="location"):
+        return self.owner.path_from_id(prop) if self.bone else prop
+
+    def curves(self, prop="location", n=3):
+        o = self.obj
+        if o is None or self.owner is None:
+            return [None] * n
+        coll, path = bag(o), self.path(prop)
+        out = [None] * n
+        for fc in coll or ():
+            if fc.data_path == path and fc.array_index < n:
+                out[fc.array_index] = fc
+        return out
+
+    def full_curves(self):
+        """Location curves with all three axes present."""
+        fcs = self.curves()
+        if None in fcs:
+            coll, path, own = bag(self.obj), self.path(), self.owner
+            first = next(iter(self.frames()), None)
+            for i in range(3):
+                if fcs[i] is None:
+                    fc = coll.new(path, index=i)
+                    if first is not None:
+                        fc.keyframe_points.insert(first, own.location[i], options={'FAST'})
+                        fc.update()
+            fcs = self.curves()
+        return fcs
+
+    def has_keys(self):
+        return any(fc is not None and len(fc.keyframe_points) for fc in self.curves())
+
+    def editable(self):
+        o = self.obj
+        if not o or not o.animation_data or not o.animation_data.action:
+            return False
+        if not o.animation_data.action.is_editable:
+            return False
+        return not any(fc and fc.lock for fc in self.curves())
+
+    def frames(self):
+        arr = [key_frames(fc) for fc in self.curves() if fc and len(fc.keyframe_points)]
+        if not arr:
+            return np.empty(0)
+        f = np.sort(np.concatenate(arr))
+        keep = np.ones(len(f), bool)
+        keep[1:] = np.diff(f) > EPS * 5
+        return f[keep]
+
+    def selected(self):
+        sel = []
+        for fc in self.curves():
+            if fc:
+                sel += [k.co.x for k in fc.keyframe_points if k.select_control_point]
+        if not sel:
+            return []
+        fr = self.frames()
+        s = np.sort(sel)
+        i = np.searchsorted(s, fr)
+        near = np.minimum(np.abs(fr - s[i.clip(0, len(s) - 1)]), np.abs(fr - s[(i - 1).clip(0)]))
+        return fr[near < EPS * 5].tolist()
+
+    def select(self, frames, extend=False):
+        frames = list(frames)
+        for fc in self.curves():
+            if fc:
+                for k in fc.keyframe_points:
+                    on = any(abs(k.co.x - f) < EPS * 5 for f in frames)
+                    if extend:
+                        on = on or k.select_control_point
+                    k.select_control_point = k.select_left_handle = k.select_right_handle = on
+
+    def matrix(self):
+        """Maps location-channel values to world space (at the current frame)."""
+        o, own = self.obj, self.owner
+        if self.bone:
+            b, mw = own.bone, o.matrix_world
+            simple = (b.use_local_location and b.use_inherit_rotation
+                      and b.inherit_scale == 'FULL')
+            if not simple:
+                return mw @ own.matrix @ own.matrix_basis.inverted_safe()
+            if own.parent:
+                return (mw @ own.parent.matrix @ own.parent.bone.matrix_local.inverted_safe()
+                        @ b.matrix_local)
+            return mw @ b.matrix_local
+        delta = Matrix.Translation(o.delta_location)
+        if o.parent is None:
+            return delta
+        if o.parent_type == 'OBJECT':
+            return o.parent.matrix_world @ o.matrix_parent_inverse @ delta
+        return o.matrix_world @ o.matrix_basis.inverted_safe() @ delta
+
+    def values(self, frame):
+        own = self.owner
+        return Vector([fc.evaluate(frame) if fc else own.location[i]
+                       for i, fc in enumerate(self.curves())])
+
+    def ensure_key(self, frame):
+        for fc in self.full_curves():
+            if kp_at(fc, frame) is None:
+                split_insert(fc, frame)
+
+    def update(self):
+        for fc in self.curves():
+            if fc:
+                fc.update()
+        o = self.obj
+        if o and o.animation_data and o.animation_data.action:
+            o.animation_data.action.update_tag()
+            o.update_tag(refresh={'TIME'})
+
+
+def gather(context):
+    """Selected targets, active one first."""
+    out = []
+    active = context.active_object
+    if context.mode == 'POSE':
+        bones = list(context.selected_pose_bones or [])
+        ab = context.active_pose_bone
+        bones.sort(key=lambda b: b != ab)
+        out = [Target(b.id_data.name, b.name) for b in bones]
+    elif context.mode == 'OBJECT':
+        objs = [o for o in context.view_layer.objects if o.select_get()]
+        objs.sort(key=lambda o: o != active)
+        out = [Target(o.name) for o in objs]
+    return [t for t in out if t.has_keys()]
+
+
+# ---------------------------------------------------------------- snapshots
+
+def snapshot(target):
+    snap = []
+    for i, fc in enumerate(target.curves()):
+        if fc is None:
+            continue
+        snap.append((i, [(tuple(k.co), tuple(k.handle_left), tuple(k.handle_right),
+                          k.handle_left_type, k.handle_right_type, k.interpolation, k.easing,
+                          k.select_control_point) for k in fc.keyframe_points]))
+    return snap
+
+
+def restore(target, snap):
+    fcs = target.curves()
+    have = {i for i, _ in snap}
+    for i, fc in enumerate(fcs):
+        if fc and i not in have:
+            coll = bag(target.obj)
+            coll.remove(fc)
+    fcs = target.curves()
+    for i, keys in snap:
+        kps = fcs[i].keyframe_points
+        if len(kps) != len(keys):
+            kps.clear()
+            kps.add(len(keys))
+        for k, (co, hl, hr, tl, tr, ip, ea, sel) in zip(kps, keys):
+            k.handle_left_type, k.handle_right_type = tl, tr
+            k.interpolation, k.easing = ip, ea
+            k.co, k.handle_left, k.handle_right = co, hl, hr
+            k.select_control_point = k.select_left_handle = k.select_right_handle = sel
+
+
+# ----------------------------------------------------------------- segments
+
+class Seg:
+    """A stretch between two keys: P0 + O0 ... P1 + O1 in space, a..b in time (0-1)."""
+    __slots__ = ("f0", "f1", "P0", "P1", "O0", "O1", "a", "b")
+
+    @property
+    def T(self):
+        return self.f1 - self.f0
+
+    def pos(self, u):
+        u = np.asarray(u, float)[:, None]
+        p0, p3 = np.array(self.P0), np.array(self.P1)
+        return bez(p0, p0 + np.array(self.O0), p3 + np.array(self.O1), p3, u)
+
+    def time(self, u):
+        return bez(0.0, self.a, self.b, 1.0, np.asarray(u, float))
+
+
+def read_seg(target, f0, f1):
+    """Read a stretch, converting it to synchronised Bezier handles. Writes keys."""
+    target.ensure_key(f0)
+    target.ensure_key(f1)
+    s = Seg()
+    s.f0, s.f1 = f0, f1
+    T = f1 - f0
+    P0, P1, D0, D1, X0, X1, W0, W1 = ([0.0] * 3 for _ in range(8))
+    for i, fc in enumerate(target.curves()):
+        k0, k1 = kp_at(fc, f0), kp_at(fc, f1)
+        P0[i], P1[i] = k0.co.y, k1.co.y
+        if k0.interpolation == 'BEZIER':
+            p = [Vector(k0.co), Vector(k0.handle_right), Vector(k1.handle_left), Vector(k1.co)]
+            clamp_handles(p)
+            x0, x1 = max(p[1].x - f0, 1e-4), max(f1 - p[2].x, 1e-4)
+            D0[i], D1[i] = (p[1].y - P0[i]) / x0, (p[2].y - P1[i]) / x1
+        else:
+            x0 = x1 = T / 3
+            if k0.interpolation == 'LINEAR':
+                D0[i] = (P1[i] - P0[i]) / T
+                D1[i] = -D0[i]
+            elif k0.interpolation != 'CONSTANT':
+                h = T * 0.01
+                D0[i] = (fc.evaluate(f0 + h) - P0[i]) / h
+                D1[i] = (fc.evaluate(f1 - h) - P1[i]) / h
+        moving = abs(P1[i] - P0[i]) + (abs(D0[i]) + abs(D1[i])) * T
+        X0[i], X1[i] = x0, x1
+        W0[i] = W1[i] = moving + 1e-9
+    x0 = sum(x * w for x, w in zip(X0, W0)) / sum(W0)
+    x1 = sum(x * w for x, w in zip(X1, W1)) / sum(W1)
+    s.P0, s.P1 = Vector(P0), Vector(P1)
+    s.O0, s.O1 = Vector(D0) * x0, Vector(D1) * x1
+    s.a, s.b = x0 / T, 1 - x1 / T
+    write_seg(target, s)
+    return s
+
+
+def write_seg(target, s):
+    T = s.T
+    for i, fc in enumerate(target.curves()):
+        k0, k1 = kp_at(fc, s.f0), kp_at(fc, s.f1)
+        k0.interpolation = 'BEZIER'
+        for k in (k0, k1):
+            l, r = k.handle_left.copy(), k.handle_right.copy()
+            k.handle_left_type = k.handle_right_type = 'FREE'
+            k.handle_left, k.handle_right = l, r
+        k0.handle_right = (s.f0 + s.a * T, s.P0[i] + s.O0[i])
+        k1.handle_left = (s.f0 + s.b * T, s.P1[i] + s.O1[i])
+
+
+def finish_keys(target, frames):
+    """Tidy handle types after an edit so the Graph Editor shows sensible handles."""
+    for fc in target.curves():
+        for f in frames:
+            k = kp_at(fc, f)
+            if k:
+                smooth_type(k)
+    target.update()
+
+
+def add_key(target, frame):
+    """Add a key on every location axis without disturbing the motion."""
+    fr = target.frames()
+    i = int(np.searchsorted(fr, frame))
+    if 0 < i < len(fr):
+        kind = {kp.interpolation for fc in target.curves() if fc
+                for kp in [kp_at(fc, fr[i - 1])] if kp}
+        if kind == {'BEZIER'}:
+            read_seg(target, fr[i - 1], fr[i])
+    target.ensure_key(frame)
+    if 0 < i < len(fr):
+        finish_keys(target, (fr[i - 1], frame, fr[i]))
+    target.update()
+
+
+def neighbours(target, frame):
+    fr = target.frames()
+    if not len(fr):
+        return None, None
+    i = int(np.argmin(np.abs(fr - frame)))
+    return (fr[i - 1] if i > 0 else None), (fr[i + 1] if i + 1 < len(fr) else None)
+
+
+# -------------------------------------------------------------------- speed
+
+def speed_unit(scene):
+    """World units per frame -> metres per second."""
+    return scene.render.fps / scene.render.fps_base * scene.unit_settings.scale_length
+
+
+def set_speed(target, frame, speed, side='BOTH'):
+    """Set the speed (world units per frame) at a key. Shape is kept when possible."""
+    M = target.matrix().to_3x3()
+    prev, nxt = neighbours(target, frame)
+    ins = read_seg(target, prev, frame) if prev is not None else None
+    out = read_seg(target, frame, nxt) if nxt is not None else None
+    # Direction to use when a side has no handle of its own.
+    dirs = []
+    for off, sgn in ((out and out.O0, 1), (ins and ins.O1, -1)):
+        if off and off.length > 1e-7:
+            dirs.append(off.normalized() * sgn)
+    if not dirs:
+        d = (out.P1 if out else ins.P1) - (ins.P0 if ins else out.P0)
+        dirs = [d.normalized() if d.length > 1e-7 else Vector((1, 0, 0))]
+
+    def solve(off, reach, other, sign, T):
+        """-> new offset, new handle length (fraction of T)."""
+        w = (M @ off).length
+        if speed <= 1e-9:
+            return Vector((0, 0, 0)), max(reach, 1 / 3)
+        if w < 1e-7:
+            d = dirs[0] * sign
+            x = max(reach, 0.2)
+            return d * (speed * x * T / max((M @ d).length, 1e-9)), x
+        x = w / speed / T
+        c = min(max(x, 0.04), max(1 - other, 0.05))
+        return (off * (speed * c * T / w) if abs(c - x) > 1e-9 else off), c
+
+    if out and side in {'BOTH', 'OUT'}:
+        out.O0, out.a = solve(out.O0, out.a, 1 - out.b, 1, out.T)
+        out.a = min(out.a, out.b)
+        write_seg(target, out)
+    if ins and side in {'BOTH', 'IN'}:
+        ins.O1, x = solve(ins.O1, 1 - ins.b, ins.a, -1, ins.T)
+        ins.b = max(1 - x, ins.a)
+        write_seg(target, ins)
+    finish_keys(target, [f for f in (prev, frame, nxt) if f is not None])
+
+
+def set_handle(target, frame, side, offset, single=False):
+    """Point a handle at a new offset (channel space); mirror it unless `single`."""
+    prev, nxt = neighbours(target, frame)
+    ins = read_seg(target, prev, frame) if prev is not None else None
+    out = read_seg(target, frame, nxt) if nxt is not None else None
+    xi = (1 - ins.b) * ins.T if ins else 0
+    xo = out.a * out.T if out else 0
+    if side == 'OUT' and out:
+        out.O0 = offset
+        if ins and not single:
+            ins.O1 = -offset * (xi / max(xo, 1e-6))
+    elif side == 'IN' and ins:
+        ins.O1 = offset
+        if out and not single:
+            out.O0 = -offset * (xo / max(xi, 1e-6))
+    for s in (ins, out):
+        if s:
+            write_seg(target, s)
+    finish_keys(target, [f for f in (prev, frame, nxt) if f is not None])
+
+
+# ------------------------------------------------------------------- timing
+
+def fit_time(s, us, ts, weight=None):
+    """Least-squares handle times so that time(us) ~ ts, within what Blender allows."""
+    us, ts = np.asarray(us, float), np.asarray(ts, float)
+    w1, w2 = 3 * (1 - us) ** 2 * us, 3 * (1 - us) * us ** 2
+    y = ts - us ** 3
+    lo, hi = 0.01, 0.99                      # the target timing already rules out spikes
+
+    def err(a, b):
+        return float(np.sum((w1 * a + w2 * b - y) ** 2))
+
+    A = np.stack((w1, w2), 1)
+    a, b = np.linalg.lstsq(A, y, rcond=None)[0]
+    if not (lo <= a <= b <= hi):
+        best = []
+        n = w1 + w2
+        d = float(np.clip(n @ y / (n @ n), lo, hi))
+        best.append((d, d))                                             # a == b
+        b_ = float(np.clip(w2 @ (y - w1 * lo) / (w2 @ w2), lo, hi))
+        best.append((lo, b_))                                           # a == lo
+        a_ = float(np.clip(w1 @ (y - w2 * hi) / (w1 @ w1), lo, hi))
+        best.append((a_, hi))                                           # b == hi
+        a, b = min(best, key=lambda p: err(*p))
+    s.a, s.b = float(a), float(b)
+
+
+def slide_frame(target, f0, f1, frame, u):
+    """Retime so the object is at path parameter `u` on `frame`. Shape is untouched."""
+    s = read_seg(target, f0, f1)
+    t = (frame - f0) / s.T
+    w1, w2 = 3 * (1 - u) ** 2 * u, 3 * (1 - u) * u * u
+    lo, hi = LIMITS
+    a, b = s.a, s.b
+    for _ in range(12):                      # smallest change, projected on the limits
+        r = t - bez(0, a, b, 1, u)
+        n = w1 * w1 + w2 * w2
+        if n < 1e-12 or abs(r) < 1e-7:
+            break
+        a, b = a + w1 * r / n, b + w2 * r / n
+        a, b = min(max(a, lo), hi), min(max(b, lo), hi)
+        if a > b:
+            a = b = (a + b) / 2
+    s.a, s.b = a, b
+    write_seg(target, s)
+    finish_keys(target, (f0, f1))
+
+
+def arc_table(s, M3, n=65):
+    """(u, normalised distance, total length) along a stretch, in world units."""
+    u = np.linspace(0, 1, n)
+    p = s.pos(u) @ np.array(M3).T
+    d = np.concatenate(([0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))))
+    return u, (d / d[-1] if d[-1] > 1e-9 else u), float(d[-1])
+
+
+def ease_xy(e, n=257):
+    q = np.linspace(0, 1, n)
+    return bez(0, e[0], e[2], 1, q), bez(0, e[1], e[3], 1, q)
+
+
+def ease_segment(target, f0, f1, e, mode='SHAPE'):
+    """Apply a cubic-bezier ease (x1, y1, x2, y2) to a stretch.
+
+    SHAPE  keep the path exactly, get as close to the ease as two keys allow
+    KEYS   keep the path and follow the ease closely by adding two in-between keys
+
+    Straight stretches need no extra keys. Eases that overshoot leave the path anyway,
+    so they always use the two existing keys.
+    """
+    M3 = target.matrix().to_3x3()
+    s = read_seg(target, f0, f1)
+    u, d, L = arc_table(s, M3)
+    if L < 1e-7:
+        finish_keys(target, (f0, f1))
+        return
+    chord = s.P1 - s.P0
+    straight = (M3 @ chord).length > 0.9995 * L
+    ex, ey = ease_xy(e)
+    overshoot = ey.min() < -1e-4 or ey.max() > 1 + 1e-4
+    overlap = e[0] > e[2] and mode == 'KEYS' and f1 - f0 >= 6
+    if overshoot or (straight and not overlap):
+        d0 = s.O0.normalized() if s.O0.length > 1e-7 else chord.normalized()
+        d1 = -s.O1.normalized() if s.O1.length > 1e-7 else chord.normalized()
+        if straight:
+            d0 = d1 = chord.normalized()
+        size = L / max((M3 @ d0).length, 1e-9), L / max((M3 @ d1).length, 1e-9)
+        x1, x2 = min(max(e[0], 0.0), 1.0), min(max(e[2], 0.0), 1.0)
+        y1, y2 = e[1], 1 - e[3]
+        if x1 > x2:                          # handles overlap: shorten like Blender does
+            k = 1 / (x1 + 1 - x2)
+            x1, x2, y1, y2 = x1 * k, 1 - (1 - x2) * k, y1 * k, y2 * k
+        s.O0, s.O1 = d0 * (y1 * size[0]), -d1 * (y2 * size[1])
+        s.a, s.b = max(x1, 0.001), min(x2, 0.999)
+        write_seg(target, s)
+        finish_keys(target, (f0, f1))
+        return
+    if straight:                             # a flat, evenly spaced line to cut up
+        s.O0, s.O1 = chord / 3, -chord / 3
+        u, d, L = arc_table(s, M3)
+    T_of_u = np.interp(d, np.maximum.accumulate(ey), ex)
+    if mode == 'KEYS' and f1 - f0 >= 6:
+        frames = [round(f0 + (f1 - f0) * k) for k in (0.25, 0.75)]
+        us = [float(np.interp((f - f0) / s.T, T_of_u, u)) for f in frames]
+        cuts, times = [0.0, *us, 1.0], [f0, *frames, f1]
+        P = [np.array(s.P0), np.array(s.P0 + s.O0), np.array(s.P1 + s.O1), np.array(s.P1)]
+        for f in frames:
+            target.ensure_key(f)
+        for j in range(3):
+            c = sub_bezier(P, cuts[j], cuts[j + 1])
+            q = Seg()
+            q.f0, q.f1 = times[j], times[j + 1]
+            q.P0, q.P1 = Vector(c[0]), Vector(c[3])
+            q.O0, q.O1 = Vector(c[1] - c[0]), Vector(c[2] - c[3])
+            v = np.linspace(0, 1, 33)
+            tt = np.interp(cuts[j] + v * (cuts[j + 1] - cuts[j]), u, T_of_u) * s.T + f0
+            fit_time(q, v, (tt - q.f0) / q.T)
+            for i, fc in enumerate(target.curves()):
+                for f, p in ((q.f0, q.P0), (q.f1, q.P1)):
+                    k = kp_at(fc, f)
+                    k.co = (k.co.x, p[i])
+            write_seg(target, q)
+        finish_keys(target, times)
+        return
+    fit_time(s, u, T_of_u)
+    write_seg(target, s)
+    finish_keys(target, (f0, f1))
+
+
+def sub_bezier(P, u0, u1):
+    def split(P, u):
+        a = [P[i] * (1 - u) + P[i + 1] * u for i in range(3)]
+        b = [a[i] * (1 - u) + a[i + 1] * u for i in range(2)]
+        c = b[0] * (1 - u) + b[1] * u
+        return [P[0], a[0], b[0], c], [c, b[1], a[2], P[3]]
+    right = split(P, u0)[1] if u0 > 0 else P
+    k = (u1 - u0) / (1 - u0) if u0 < 1 else 0
+    return split(right, k)[0] if k < 1 else right
+
+
+def native_ease(target, f0, f1, kind):
+    """Blender's own BOUNCE / ELASTIC interpolation."""
+    target.ensure_key(f0)
+    target.ensure_key(f1)
+    for fc in target.curves():
+        k = kp_at(fc, f0)
+        k.interpolation, k.easing = kind, 'AUTO'
+    target.update()
+
+
+def reset_segment(target, f0, f1):
+    for fc in target.curves():
+        if not fc:
+            continue
+        a, b = kp_at(fc, f0), kp_at(fc, f1)
+        if a:
+            a.interpolation = 'BEZIER'
+            a.handle_left_type = a.handle_right_type = 'AUTO_CLAMPED'
+        if b:
+            b.handle_left_type = b.handle_right_type = 'AUTO_CLAMPED'
+    target.update()
+
+
+def retime(fc, mapping):
+    """Move keys in time ({old: new}); handles stretch with the gap they live in."""
+    kps = fc.keyframe_points
+    old = [(k.co.x, k.handle_left.copy(), k.handle_right.copy()) for k in kps]
+
+    def new(x):
+        for a, b in mapping.items():
+            if abs(a - x) < EPS * 5:
+                return b
+        return x
+    nx = [new(o[0]) for o in old]
+    for i, k in enumerate(kps):
+        x, hl, hr = old[i]
+        kl = (nx[i] - nx[i - 1]) / (x - old[i - 1][0]) if i else 1
+        kr = (nx[i + 1] - nx[i]) / (old[i + 1][0] - x) if i + 1 < len(kps) else 1
+        k.co = (nx[i], k.co.y)
+        k.handle_left = (nx[i] - (x - hl.x) * kl, hl.y)
+        k.handle_right = (nx[i] + (hr.x - x) * kr, hr.y)
+
+
+def other_curves(target):
+    """Every other channel of the same object or bone."""
+    o = target.obj
+    loc = target.path()
+    prefix = target.owner.path_from_id() + "." if target.bone else ""
+    return [fc for fc in bag(o) or () if fc.data_path != loc and
+            (fc.data_path.startswith(prefix) if target.bone
+             else not fc.data_path.startswith("pose.bones"))]
+
+
+def shift_keys(target, frames, delta, others=False):
+    """Move keys in time, stopping at their neighbours. Returns the applied shift."""
+    all_f = list(target.frames())
+    sel = [f for f in all_f if any(abs(f - s) < EPS * 5 for s in frames)]
+    rest = [f for f in all_f if f not in sel]
+    for f in sel:
+        for r in rest:
+            if delta > 0 and r > f:
+                delta = min(delta, max(r - f - 1, 0))
+            if delta < 0 and r < f:
+                delta = max(delta, min(r - f + 1, 0))
+    if delta:
+        m = {f: f + delta for f in sel}
+        for fc in [c for c in target.curves() if c] + (other_curves(target) if others else []):
+            retime(fc, m)
+            fc.update()
+        target.update()
+    return delta
+
+
+def even_speed(target, frames, whole=False, others=True):
+    """Retime inner keys so the whole run is covered at one speed. -> spread before/after."""
+    fr = [f for f in target.frames() if frames[0] - EPS <= f <= frames[-1] + EPS]
+    M3 = target.matrix().to_3x3()
+    segs = [read_seg(target, a, b) for a, b in zip(fr, fr[1:])]
+    tabs = [arc_table(s, M3) for s in segs]
+    L = np.array([t[2] for t in tabs])
+    if L.sum() < 1e-7:
+        return None
+    before = speed_spread(target, fr[0], fr[-1])
+    # A pause has no length; keep its keys at least one frame apart.
+    cum = np.concatenate(([0], np.cumsum(L))) / L.sum()
+    new = fr[0] + cum * (fr[-1] - fr[0])
+    if whole:
+        new = np.round(new)
+        new[0], new[-1] = fr[0], fr[-1]
+    gap = 1.0 if whole else min(0.25, (fr[-1] - fr[0]) / (2 * len(fr)))
+    for i in range(1, len(new)):
+        new[i] = max(new[i], new[i - 1] + gap)
+    new[-1] = fr[-1]
+    for i in range(len(new) - 2, 0, -1):
+        new[i] = min(new[i], new[i + 1] - gap)
+    m = {a: float(b) for a, b in zip(fr, new)}
+    for fc in target.curves() + (other_curves(target) if others else []):
+        retime(fc, m)
+        fc.update()
+    for s, (u, d, _l), a, b in zip(segs, tabs, new, new[1:]):
+        s.f0, s.f1 = float(a), float(b)
+        fit_time(s, u, d)
+        write_seg(target, s)
+    finish_keys(target, new)
+    return before, speed_spread(target, fr[0], fr[-1])
+
+
+def speed_spread(target, f0, f1):
+    _f, _p, v = sample(target, f0, f1, 4)
+    return float(v.std() / v.mean()) if len(v) and v.mean() > 1e-9 else 0.0
+
+
+def gravity_arc(target, f0, f1, g_vec):
+    """Make a stretch a true ballistic arc. `g_vec` is world units per frame squared."""
+    s = read_seg(target, f0, f1)
+    g = target.matrix().to_3x3().inverted_safe() @ g_vec
+    T = s.T
+    v0 = (s.P1 - s.P0) / T - g * (T / 2)
+    v1 = v0 + g * T
+    s.a, s.b = 1 / 3, 2 / 3
+    s.O0, s.O1 = v0 * (T / 3), -v1 * (T / 3)
+    write_seg(target, s)
+    finish_keys(target, (f0, f1))
+
+
+# ----------------------------------------------------------------- sampling
+
+def sample(target, f0, f1, per_frame):
+    """-> frames, world positions, speed per interval (world units per frame)."""
+    n = max(int(round((f1 - f0) * per_frame)), 1)
+    fr = np.linspace(f0, f1, min(n, 4000) + 1)
+    own = target.owner
+    loc = np.empty((len(fr), 3))
+    lst = fr.tolist()
+    for i, fc in enumerate(target.curves()):
+        if fc is None:
+            loc[:, i] = own.location[i]
+        else:
+            ev = fc.evaluate
+            loc[:, i] = [ev(f) for f in lst]
+    M = np.array(target.matrix())
+    pos = loc @ M[:3, :3].T + M[:3, 3]
+    v = np.linalg.norm(np.diff(pos, axis=0), axis=1) / np.maximum(np.diff(fr), 1e-9)
+    return fr, pos, v
+
+
+def signature(target):
+    out = []
+    for fc in target.curves():
+        if fc is None:
+            out.append(None)
+            continue
+        kps = fc.keyframe_points
+        parts = []
+        for name in ("co", "handle_left", "handle_right"):
+            a = np.empty(len(kps) * 2, dtype=np.float32)
+            kps.foreach_get(name, a)
+            parts.append(a.tobytes())
+        out.append((tuple(parts), tuple(k.interpolation for k in kps),
+                    tuple(k.select_control_point for k in kps)))
+    return tuple(out), tuple(tuple(r) for r in target.matrix()), tuple(target.owner.location)

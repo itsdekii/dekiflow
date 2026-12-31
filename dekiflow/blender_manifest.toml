@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "dekiflow"
+version = "1.1.1"
+name = "Dekiflow"
+tagline = "Shape motion and timing directly on the path in 3D"
+maintainer = "deki"
+website = "https://github.com/itsdekii/dekiflow"
+type = "add-on"
+tags = ["Animation", "3D View"]
+blender_version_min = "4.2.0"
+license = ["SPDX-License-Identifier: GPL-3.0-or-later"]
+
+[permissions]
+files = "Save your ease presets"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc"]
