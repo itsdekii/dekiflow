@@ -8,7 +8,7 @@ website = "https://github.com/itsdekii/dekiflow"
 type = "add-on"
 tags = ["Animation", "3D View"]
 blender_version_min = "4.2.0"
-license = ["SPDX-License-Identifier: GPL-3.0-or-later"]
+license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
 files = "Save your ease presets"
