@@ -2,7 +2,6 @@
 """The modal path editor."""
 import math
 import time
-import time
 import bpy
 import numpy as np
 from bpy_extras import view3d_utils as vu
@@ -264,7 +263,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                     return ('LABEL', ti, i)
         for kind, rad in (('KEY', 11), ('HANDLE', 9), ('DOT', 7)):
             for ti, lay in enumerate(lays):
-                pts = {'KEY': lay.keys, 'HANDLE': [h[2] for h in lay.handles],
+                pts = {'KEY': lay.keys, 'HANDLE': lay.grips,
                        'DOT': lay.dots if cfg.show_dots else ()}[kind]
                 i = near(pts, m, rad * u)
                 if i is None:
@@ -786,9 +785,9 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             M = t.matrix()
             L = M.inverted_safe() @ X @ M           # the same transform in channel space
             L3 = L.to_3x3()
-            fcs = t.curves()
+            fcs = [(fc.keyframe_points, core.key_frames(fc)) for fc in t.curves()]
             for f in frames:
-                ks = [core.kp_at(fc, f) for fc in fcs]
+                ks = [kps[int(np.abs(fr - f).argmin())] for kps, fr in fcs]
                 p = Vector([k.co.y for k in ks])
                 q = L @ p
                 hl = Vector([k.handle_left.y for k in ks]) - p

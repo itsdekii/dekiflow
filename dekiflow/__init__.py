@@ -2,7 +2,7 @@
 """Dekiflow: shape motion and timing directly on the path in 3D."""
 import bpy
 from bpy.app.handlers import persistent
-from . import draw, easing, edit, ops, tour, ui
+from . import core, draw, easing, edit, ops, tour, ui
 from .state import S
 
 classes = (*ops.classes, edit.DEKIFLOW_OT_edit, tour.DEKIFLOW_OT_tour, *ui.classes)
@@ -11,11 +11,13 @@ _handles = []
 
 @persistent
 def _on_load(*_args):
+    core.forget()
     S.reset()
 
 
 @persistent
 def _on_undo(*_args):
+    core.forget()
     S.path_cache.clear()
     S.mesh_cache.clear()
 
@@ -26,6 +28,8 @@ def _on_depsgraph(_scene, depsgraph):
         kind = type(up.id).__name__
         if kind == 'Action':
             S.path_cache.clear()
+            if not S.dragging:               # our own drags do not reorder curves
+                core.forget()
         elif up.is_updated_geometry and kind == 'Object':
             for key in [k for k in S.mesh_cache if k[0] == up.id.name]:
                 del S.mesh_cache[key]

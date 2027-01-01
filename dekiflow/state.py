@@ -21,6 +21,8 @@ class State:
         self.pad_open = False
         self.pad_ease = [0.42, 0.0, 0.58, 1.0]
         self.path_cache = {}
+        self.layout_cache = {}   # (target id, region) -> (what it depends on, Layout)
+        self.gpu_cache = {}      # (name, region) -> (what it depends on, ready to draw)
         self.ghosts = {}         # target id -> list of ghost batches
         self.traces = {}         # target id -> (frames, positions)
         self.mesh_cache = {}

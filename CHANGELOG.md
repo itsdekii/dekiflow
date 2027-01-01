@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.3 - 2027-01-01
+
+Faster viewport, with the same look and the same controls.
+
+- Playback, orbiting and moving the mouse only recalculate what changed
+- Much faster with a key on every frame, such as motion capture, and with many bones selected
+- Dragging and selecting keys is faster on long animations
+- With more than 12 or so keys selected, handles stay close to the path instead of spreading out to avoid each other
+- Speed Ghosts of very dense models show fewer copies
+
 ## 1.2.2 - 2026-12-31
 
 - `Alt`+drag a handle or a speed label to change one side only, also with *Emulate 3 Button Mouse* turned on. Pressing `Alt` during the drag still works

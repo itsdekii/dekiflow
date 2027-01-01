@@ -15,6 +15,7 @@ EPS = 1e-3
 # Shortest handle when sliding a frame, as a fraction of the stretch. Shorter ones make the speed spike at the key.
 LIMITS = (0.05, 0.95)
 AUTO = {'AUTO', 'AUTO_CLAMPED', 'VECTOR'}
+SELECT = ("select_control_point", "select_left_handle", "select_right_handle")
 
 
 # ------------------------------------------------------------------ f-curves
@@ -41,6 +42,40 @@ def find_fc(coll, path, index):
         if fc.array_index == index and fc.data_path == path:
             return fc
     return None
+
+
+# Rigs have thousands of curves, so remember where each one sits in its collection.
+_index = {}
+
+
+def forget():
+    """Call when curves may have been added, removed or reordered."""
+    _index.clear()
+
+
+def curve_index(idb, coll):
+    """{data path: {array index: position in the collection}}."""
+    act = idb.animation_data.action
+    state = (act.as_pointer(), idb.animation_data.action_slot_handle
+             if hasattr(idb.animation_data, "action_slot_handle") else 0, len(coll))
+    hit = _index.get(idb.name_full)
+    if hit and hit[0] == state:
+        return hit[1]
+    where = {}
+    for n, fc in enumerate(coll):
+        where.setdefault(fc.data_path, {})[fc.array_index] = n
+    _index[idb.name_full] = (state, where)
+    return where
+
+
+def key_array(fc, name, kind=np.int32):
+    a = np.empty(len(fc.keyframe_points), dtype=kind)
+    fc.keyframe_points.foreach_get(name, a)
+    return a
+
+
+def enum_value(prop, name):
+    return bpy.types.Keyframe.bl_rna.properties[prop].enum_items[name].value
 
 
 def key_frames(fc):
@@ -176,10 +211,17 @@ class Target:
         if o is None or self.owner is None:
             return [None] * n
         coll, path = bag(o), self.path(prop)
-        out = [None] * n
-        for fc in coll or ():
-            if fc.data_path == path and fc.array_index < n:
-                out[fc.array_index] = fc
+        if not coll:
+            return [None] * n
+        for _try in range(2):
+            out = [None] * n
+            for axis, pos in curve_index(o, coll).get(path, {}).items():
+                if axis < n:
+                    out[axis] = coll[pos]
+            if all(fc is None or (fc.array_index == i and fc.data_path == path)
+                   for i, fc in enumerate(out)):
+                break
+            forget()                         # reordered since we last looked
         return out
 
     def full_curves(self):
@@ -221,7 +263,7 @@ class Target:
         sel = []
         for fc in self.curves():
             if fc:
-                sel += [k.co.x for k in fc.keyframe_points if k.select_control_point]
+                sel += key_frames(fc)[key_array(fc, "select_control_point", bool)].tolist()
         if not sel:
             return []
         fr = self.frames()
@@ -231,14 +273,19 @@ class Target:
         return fr[near < EPS * 5].tolist()
 
     def select(self, frames, extend=False):
-        frames = list(frames)
+        frames = np.sort(np.array(list(frames), float))
         for fc in self.curves():
-            if fc:
-                for k in fc.keyframe_points:
-                    on = any(abs(k.co.x - f) < EPS * 5 for f in frames)
-                    if extend:
-                        on = on or k.select_control_point
-                    k.select_control_point = k.select_left_handle = k.select_right_handle = on
+            if fc and len(fc.keyframe_points):
+                fr = key_frames(fc)
+                on = np.zeros(len(fr), bool)
+                if len(frames):
+                    i = np.searchsorted(frames, fr)
+                    on = np.minimum(np.abs(fr - frames[i.clip(0, len(frames) - 1)]),
+                                    np.abs(fr - frames[(i - 1).clip(0)])) < EPS * 5
+                if extend:
+                    on = on | key_array(fc, "select_control_point", bool)
+                for name in SELECT:
+                    fc.keyframe_points.foreach_set(name, on)
 
     def matrix(self):
         """Maps location-channel values to world space (at the current frame)."""
@@ -287,22 +334,24 @@ def gather_all(context, first_only=False):
     def has_keys(owner, path):
         name = owner.name
         if name not in keyed:                # one pass per action, however many bones
-            keyed[name] = {fc.data_path for fc in bag(owner) or ()
-                           if fc.data_path.endswith("location") and len(fc.keyframe_points)}
+            coll = bag(owner)
+            keyed[name] = curve_index(owner, coll) if coll else ()
         return path in keyed[name]
     if context.mode == 'POSE':
         ab = context.active_pose_bone
         bones = sorted(context.selected_pose_bones or [], key=lambda b: b != ab)
         for b in bones:
-            if has_keys(b.id_data, b.path_from_id("location")):
-                out.append(Target(b.id_data.name, b.name))
+            t = Target(b.id_data.name, b.name)
+            if has_keys(b.id_data, b.path_from_id("location")) and t.has_keys():
+                out.append(t)
                 if first_only:
                     break
     elif context.mode == 'OBJECT':
         objs = [o for o in context.view_layer.objects if o.select_get()]
         for o in sorted(objs, key=lambda o: o != active):
-            if has_keys(o, "location"):
-                out.append(Target(o.name))
+            t = Target(o.name)
+            if has_keys(o, "location") and t.has_keys():
+                out.append(t)
                 if first_only:
                     break
     return out
@@ -316,35 +365,42 @@ def gather(context):
 
 # ---------------------------------------------------------------- snapshots
 
+_SNAP = (("handle_left_type", np.int32, 1), ("handle_right_type", np.int32, 1),
+         ("interpolation", np.int32, 1), ("easing", np.int32, 1), ("co", np.float32, 2),
+         ("handle_left", np.float32, 2), ("handle_right", np.float32, 2),
+         *((name, bool, 1) for name in SELECT[:1]))
+
+
 def snapshot(target):
     snap = []
     for i, fc in enumerate(target.curves()):
         if fc is None:
             continue
-        snap.append((i, [(tuple(k.co), tuple(k.handle_left), tuple(k.handle_right),
-                          k.handle_left_type, k.handle_right_type, k.interpolation, k.easing,
-                          k.select_control_point) for k in fc.keyframe_points]))
+        kps, data = fc.keyframe_points, []
+        for name, kind, width in _SNAP:
+            a = np.empty(len(kps) * width, dtype=kind)
+            kps.foreach_get(name, a)
+            data.append(a)
+        snap.append((i, len(kps), data))
     return snap
 
 
 def restore(target, snap):
-    fcs = target.curves()
-    have = {i for i, _ in snap}
-    for i, fc in enumerate(fcs):
+    have = {i for i, _n, _d in snap}
+    for i, fc in enumerate(target.curves()):
         if fc and i not in have:
-            coll = bag(target.obj)
-            coll.remove(fc)
+            bag(target.obj).remove(fc)
+            forget()
     fcs = target.curves()
-    for i, keys in snap:
+    for i, n, data in snap:
         kps = fcs[i].keyframe_points
-        if len(kps) != len(keys):
+        if len(kps) != n:
             kps.clear()
-            kps.add(len(keys))
-        for k, (co, hl, hr, tl, tr, ip, ea, sel) in zip(kps, keys):
-            k.handle_left_type, k.handle_right_type = tl, tr
-            k.interpolation, k.easing = ip, ea
-            k.co, k.handle_left, k.handle_right = co, hl, hr
-            k.select_control_point = k.select_left_handle = k.select_right_handle = sel
+            kps.add(n)
+        for (name, _kind, _w), a in zip(_SNAP, data):
+            kps.foreach_set(name, a)
+        for name in SELECT[1:]:
+            kps.foreach_set(name, data[-1])
 
 
 # ----------------------------------------------------------------- segments
@@ -785,6 +841,18 @@ def gravity_arc(target, f0, f1, g_vec):
 
 def sample(target, f0, f1, per_frame):
     """-> frames, world positions, speed per interval (world units per frame)."""
+    fr, loc = sample_local(target, f0, f1, per_frame)
+    return (fr, *to_world(target.matrix(), fr, loc))
+
+
+def to_world(matrix, fr, loc):
+    M = np.array(matrix)
+    pos = loc @ M[:3, :3].T + M[:3, 3]
+    return pos, np.linalg.norm(np.diff(pos, axis=0), axis=1) / np.maximum(np.diff(fr), 1e-9)
+
+
+def sample_local(target, f0, f1, per_frame):
+    """-> frames, location-channel values. Independent of parents and rig pose."""
     n = max(int(round((f1 - f0) * per_frame)), 1)
     fr = np.linspace(f0, f1, min(n, 4000) + 1)
     own = target.owner
@@ -796,24 +864,31 @@ def sample(target, f0, f1, per_frame):
         else:
             ev = fc.evaluate
             loc[:, i] = [ev(f) for f in lst]
-    M = np.array(target.matrix())
-    pos = loc @ M[:3, :3].T + M[:3, 3]
-    v = np.linalg.norm(np.diff(pos, axis=0), axis=1) / np.maximum(np.diff(fr), 1e-9)
-    return fr, pos, v
+    return fr, loc
 
 
 def signature(target):
-    out = []
-    for fc in target.curves():
+    """Changes whenever the curves do. Says nothing about parents or the rig pose."""
+    out, own = [], target.owner
+    for i, fc in enumerate(target.curves()):
         if fc is None:
-            out.append(None)
+            out.append(own.location[i])
             continue
-        kps = fc.keyframe_points
-        parts = []
-        for name in ("co", "handle_left", "handle_right"):
-            a = np.empty(len(kps) * 2, dtype=np.float32)
-            kps.foreach_get(name, a)
-            parts.append(a.tobytes())
-        out.append((tuple(parts), tuple(k.interpolation for k in kps),
-                    tuple(k.select_control_point for k in kps)))
-    return tuple(out), tuple(tuple(r) for r in target.matrix()), tuple(target.owner.location)
+        out.append(tuple(key_array(fc, name, kind).tobytes() if width == 1 else
+                         _pairs(fc, name).tobytes() for name, kind, width in _WATCH))
+        out.append(_modifiers(fc))
+    return tuple(out)
+
+
+_WATCH = (("co", np.float32, 2), ("handle_left", np.float32, 2), ("handle_right", np.float32, 2),
+          ("interpolation", np.int32, 1), ("select_control_point", bool, 1))
+
+
+def _pairs(fc, name):
+    a = np.empty(len(fc.keyframe_points) * 2, dtype=np.float32)
+    fc.keyframe_points.foreach_get(name, a)
+    return a
+
+
+def _modifiers(fc):
+    return (fc.extrapolation, len(fc.modifiers))

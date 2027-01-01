@@ -5,6 +5,7 @@ Plain objects are placed straight from their F-curves, so their ghosts are live.
 Rigs, constraints and parents need the real evaluated pose, which means stepping
 through frames; that only happens on request or after one of our own edits.
 """
+import math
 import bpy
 import gpu
 import numpy as np
@@ -14,6 +15,7 @@ from . import core
 from .state import S, redraw
 
 MAX_VERTS = 1_500_000
+MAX_TRIS = 15_000_000                       # per redraw, for all the ghosts of an object
 
 
 def mesh_arrays(obj, depsgraph):
@@ -55,10 +57,18 @@ def is_simple(target):
             and not o.constraints and o.parent is None)
 
 
-def basis_at(o, frame, coll):
+ROTATION = {'QUATERNION': ("rotation_quaternion", 4), 'AXIS_ANGLE': ("rotation_axis_angle", 4)}
+
+
+def transform_curves(target):
+    """{property: its curves}, looked up once for all the ghosts of an object."""
+    rot = ROTATION.get(target.obj.rotation_mode, ("rotation_euler", 3))
+    return {p: target.curves(p, n) for p, n in (("location", 3), rot, ("scale", 3))}
+
+
+def basis_at(o, frame, curves):
     def val(path, n, base):
-        fcs = [core.find_fc(coll, path, i) for i in range(n)]
-        return [fc.evaluate(frame) if fc else base[i] for i, fc in enumerate(fcs)]
+        return [fc.evaluate(frame) if fc else base[i] for i, fc in enumerate(curves[path])]
     loc = Vector(val("location", 3, o.location)) + o.delta_location
     if o.rotation_mode == 'QUATERNION':
         q = Quaternion(val("rotation_quaternion", 4, o.rotation_quaternion)).normalized()
@@ -91,20 +101,27 @@ def draw(context, cfg):
             if not is_simple(t):
                 continue
             data, o = path_data(t, context.scene, cfg), t.obj
+            if data is None:
+                continue
             key = (t.obj_name, cfg.ghost_style)
             if key not in S.mesh_cache:
                 arr = mesh_arrays(o, context.evaluated_depsgraph_get())
-                S.mesh_cache[key] = make_batch(arr, cfg.ghost_style) if arr else None
-            batch = S.mesh_cache[key]
+                S.mesh_cache[key] = (make_batch(arr, cfg.ghost_style), len(arr[2])) \
+                    if arr else (None, 0)
+            batch, size = S.mesh_cache[key]
             if batch is None:
                 continue
-            coll = core.bag(o)
+            curves = transform_curves(t)
             frames = ghost_frames(data, cfg.ghost_step)
+            # Very dense models: fewer copies instead of a viewport that crawls.
+            most = max(MAX_TRIS // max(size, 1), 6)
+            if len(frames) > most:
+                frames = frames[::math.ceil(len(frames) / most)]
             cols = speed_colors(np.interp(frames, data.frames, data.vert_v), data.avg)
             sh.bind()
             for f, c in zip(frames[:400], cols):
                 with gpu.matrix.push_pop():
-                    gpu.matrix.multiply_matrix(basis_at(o, float(f), coll))
+                    gpu.matrix.multiply_matrix(basis_at(o, float(f), curves))
                     sh.uniform_float("color", (*c, cfg.ghost_opacity))
                     batch.draw(sh)
         sh.bind()

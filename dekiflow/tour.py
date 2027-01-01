@@ -228,8 +228,8 @@ def _key(sh, p, u, hot=False):
 def _cursor(sh, p, u):
     x, y = p
     pts = np.array(((0, 0), (0, -17), (12, -12)), float) * u
-    sh._fan([(x, y)], pts + (1.5 * u, -1.5 * u), (0, 0, 0, 0.6))
-    sh._fan([(x, y)], pts, (1, 1, 1, 1))
+    sh.polygon(pts + (x + 1.5 * u, y - 1.5 * u), (0, 0, 0, 0.6))
+    sh.polygon(pts + (x, y), (1, 1, 1, 1))
 
 
 def _picture(sh, name, r, t, u):
