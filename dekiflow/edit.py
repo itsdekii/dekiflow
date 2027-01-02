@@ -5,18 +5,21 @@ import time
 import bpy
 import numpy as np
 from bpy_extras import view3d_utils as vu
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 from mathutils.geometry import intersect_line_line
 from . import core, draw, ops, tour
 from .state import S, redraw
 
-IDLE = ("Drag keys, handles, dots or the m/s labels  |  Ctrl+Click path: add key  |  "
-        "Right-click path: timing  |  E: ease pad  |  Esc: finish")
+IDLE = ("Drag keys, handles, dots or the speed labels  |  Ctrl+Click path: add key  |  "
+        "Right-click path: timing  |  E: ease pad  |  Q: position / rotation  |  Esc: finish")
+IDLE_TURN = IDLE.replace("handles, ", "")
 HINTS = {
     'LABEL': "Drag up/down: speed  |  Shift: fine  |  Alt+Drag: outgoing side only  |  "
-             "Ctrl+Click: stop here  |  Double-click: type m/s",
+             "Ctrl+Click: stop here  |  Double-click: type it",
     'KEY': "Drag: move  |  Wheel: shift in time (Shift: 5)  |  G / R / S  |  "
            "Shift+Click: add to selection  |  Double-click: go to frame  |  X: delete",
+    'TURN': "Drag: rotate (X / Y / Z: own axis)  |  R: spin  |  Wheel: shift in time  |  "
+            "Shift+Click: add to selection  |  Double-click: go to frame",
     'HANDLE': "Drag: bend the path and set its speed  |  Alt+Drag: this side only",
     'DOT': "Drag along the path: retime this frame, same shape  |  Ctrl+Click: add key  |  "
            "Double-click: go to frame",
@@ -98,12 +101,20 @@ def inside(r, x, y, pad=0):
     return r[0] - pad <= x <= r[2] + pad and r[1] - pad <= y <= r[3] + pad
 
 
-def near(pts, m, radius):
+def idle(context):
+    ts = core.gather(context)
+    return IDLE_TURN if ts and ts[0].turns else IDLE
+
+
+def near(pts, m, radius, away=None):
+    """Index of the closest point. `away` breaks ties where a path runs over itself."""
     if not len(pts):
         return None
     d = np.hypot(*(np.asarray(pts) - m).T)
     d[~np.isfinite(d)] = 1e9
     i = int(np.argmin(d))
+    if away is not None and d[i] <= radius:
+        i = int(np.argmin(np.where(d <= d[i] + 3 * draw.scale(), away, np.inf)))
     return i if d[i] <= radius else None
 
 
@@ -125,9 +136,10 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             return {'FINISHED'}
         context.scene.dekiflow.enabled = True
         bpy.ops.ed.undo_push(message="Dekiflow: Edit Path")   # the first undo returns here
-        S.editing, S.hint, S.message = True, IDLE, ""
+        S.editing, S.hint, S.message = True, idle(context), ""
         S.hover = S.box = S.typing = S.axis = None
         S.dragging = False
+        S.auto.clear()
         self.drag = None
         self.press = None
         self.last_click = (0.0, 0, 0)
@@ -145,6 +157,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         self.flush_wheel(context)
         S.editing = S.dragging = False
         S.grip = None
+        S.auto.clear()
         S.hover = S.box = S.typing = S.axis = S.mouse = None
         redraw()
         return {'FINISHED'}
@@ -152,6 +165,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
     def cancel(self, context):
         S.editing = S.dragging = False
         S.grip = None
+        S.auto.clear()
 
     def modal(self, context, event):
         try:
@@ -186,6 +200,10 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 S.hover = None
                 redraw()
             return {'PASS_THROUGH'}
+        if not self.press and draw.hidden(context, context.scene.dekiflow):
+            # Nothing on screen to grab, and a stray click should not drop the selection.
+            return {'RUNNING_MODAL'} if event.type == 'LEFTMOUSE' and not on_gizmo(context, v) \
+                else {'PASS_THROUGH'}
         self.view = v
         S.mouse = (v.region.as_pointer(), v.x, v.y)
         if self.press:
@@ -194,7 +212,8 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             hit = self.pick(context, v)
             if hit != S.hover:
                 S.hover, S.message = hit, ""
-                S.hint = HINTS[hit[0]] if hit else IDLE
+                turn = hit and hit[0] == 'KEY' and self.lays[hit[1]].target.turns
+                S.hint = HINTS['TURN' if turn else hit[0]] if hit else idle(context)
                 redraw()
             return {'PASS_THROUGH'}
         if event.value not in {'PRESS', 'DOUBLE_CLICK'}:
@@ -265,7 +284,9 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             for ti, lay in enumerate(lays):
                 pts = {'KEY': lay.keys, 'HANDLE': lay.grips,
                        'DOT': lay.dots if cfg.show_dots else ()}[kind]
-                i = near(pts, m, rad * u)
+                # Turning back and forth draws the same arc twice: take the pass that is playing.
+                i = near(pts, m, rad * u, np.abs(lay.data.dot_f - context.scene.frame_current)
+                         if kind == 'DOT' and lay.target.turns and len(pts) else None)
                 if i is None:
                     continue
                 if kind == 'HANDLE':
@@ -280,14 +301,15 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                     continue
                 return (kind, ti, i)
         for ti, lay in enumerate(lays):
-            f = self.frame_under(lay, m, 9 * u)
+            f = self.frame_under(lay, m, 9 * u, now=context.scene.frame_current
+                                 if lay.target.turns else None)
             sp = f is not None and self.span(lay, f)
             if sp:
                 return ('SEG', ti, *sp)
         return None
 
     @staticmethod
-    def frame_under(lay, m, radius, lo=None, hi=None):
+    def frame_under(lay, m, radius, lo=None, hi=None, now=None):
         """Frame of the closest point on the drawn path (between samples too)."""
         p, fr = lay.path, lay.data.frames
         a, b = p[:-1], p[1:]
@@ -298,6 +320,8 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
         if lo is not None:
             q[(fr[1:] <= lo) | (fr[:-1] >= hi)] = 1e9
         i = int(np.argmin(q))
+        if now is not None and q[i] <= radius:
+            i = int(np.argmin(np.where(q <= q[i] + 3 * draw.scale(), np.abs(fr[1:] - now), np.inf)))
         return float(fr[i] + (fr[i + 1] - fr[i]) * t[i]) if q[i] <= radius else None
 
     @staticmethod
@@ -333,7 +357,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             lay = self.lays[hit[1]]
             t = lay.target
             if not t.editable():
-                S.message = f"{t.label}: location channels are locked or the action is read-only"
+                S.message = f"{t.label}: these channels are locked or the action is read-only"
                 redraw()
                 return {'RUNNING_MODAL'}
         if kind is None:
@@ -361,7 +385,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             self.begin(context, v, 'MOVE', depth=lay.data.key_p[hit[3]], axis=hit[2])
         elif kind == 'LABEL':
             f = float(lay.data.keys[hit[2]])
-            unit = core.speed_unit(context.scene)
+            unit, name = t.unit(context.scene)
             pair = [x for x in lay.data.key_v[hit[2]] if x is not None]
             if not pair:
                 return {'RUNNING_MODAL'}
@@ -371,11 +395,11 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             if dbl:
                 S.typing = (t.id, f, "")
-                S.hint = "Type a speed in m/s, then Enter  |  Esc: cancel"
+                S.hint = f"Type a speed in{name}, then Enter  |  Esc: cancel"
                 redraw()
                 return {'RUNNING_MODAL'}
             self.begin(context, v, 'SPEED', target=t, frame=f, v0=pair[-1],
-                       avg=lay.data.avg, unit=unit, **self.held(event))
+                       avg=lay.data.avg, unit=unit, name=name, **self.held(event))
         elif kind == 'HANDLE':
             i, side = hit[2], hit[3]
             f = float(lay.data.keys[i])
@@ -532,6 +556,9 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             S.pad_open = not S.pad_open
             redraw()
             return {'RUNNING_MODAL'}
+        if k == 'Q':
+            self.switch(context)
+            return {'RUNNING_MODAL'}
         lays = self.layouts(context, v)
         any_sel = any(lay.data.sel for lay in lays)
         if k == 'A' and lays:
@@ -547,7 +574,10 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             pts = [p for lay in lays for f, p in zip(lay.data.keys, lay.data.key_p)
                    if f in lay.data.sel]
-            if pts:
+            if k == 'S' and all(lay.target.turns for lay in lays if lay.data.sel):
+                S.message = "Rotations cannot be scaled: use G or R"
+                redraw()
+            elif pts:
                 self.begin(context, v, {'G': 'MOVE', 'R': 'ROTATE', 'S': 'SCALE'}[k],
                            depth=np.mean(pts, 0), confirm=True)
             return {'RUNNING_MODAL'}
@@ -558,21 +588,37 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         return {'PASS_THROUGH'}
 
+    def switch(self, context):
+        """Between the path of the position and the arc of the rotation."""
+        now = core.gather(context)
+        other = 'LOCATION' if now and now[0].turns else 'ROTATION'
+        word = "position" if other == 'LOCATION' else "rotation"
+        context.scene.dekiflow.channel = other
+        found = core.gather(context)
+        if found and found[0].turns == (other == 'ROTATION'):
+            S.message = f"Editing the {word}"
+        else:
+            S.message = f"No {word} keys here"
+        S.hover, S.hint = None, idle(context)
+        S.path_cache.clear()
+        redraw()
+
     def on_type(self, context, event):
         tid, frame, s = S.typing
         if event.type == 'MOUSEMOVE' or event.value != 'PRESS':
             return {'RUNNING_MODAL'}
         if event.type in {'RET', 'NUMPAD_ENTER'}:
-            S.typing, S.hint = None, IDLE
+            S.typing, S.hint = None, idle(context)
             try:
                 val = max(float(s), 0.0)
             except ValueError:
                 redraw()
                 return {'RUNNING_MODAL'}
-            core.set_speed(core.Target(*tid), frame, val / core.speed_unit(context.scene))
+            t = core.target(tid)
+            core.set_speed(t, frame, val / t.unit(context.scene)[0])
             self.commit(context, "Dekiflow: Set Speed")
         elif event.type in {'ESC', 'RIGHTMOUSE', 'LEFTMOUSE'}:
-            S.typing, S.hint = None, IDLE
+            S.typing, S.hint = None, idle(context)
         elif event.type == 'BACK_SPACE':
             S.typing = (tid, frame, s[:-1])
         elif event.type in NUM and len(s) < 9:
@@ -587,6 +633,14 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                          'axis': None, 'confirm': False, 'click': None, 'fine': np.zeros(2),
                          'last': v.m, 'button': 'LEFTMOUSE', 'single': False, **kw}
         lays = self.layouts(context, v)
+        if kind in {'MOVE', 'ROTATE'}:
+            held = [lays[d['click'][0]]] if d['click'] else [la for la in lays if la.data.sel]
+            if held and held[0].target.turns:
+                t, sp = held[0].target, held[0].data.space
+                at = t.values(d['click'][1] if d['click'] else t.selected()[0])
+                d['pivot'], d['axes'] = Vector(sp.pivot), [sp.axis(at, i) for i in range(3)]
+                if kind == 'ROTATE':
+                    d['depth'] = d['pivot']
         if kind in {'MOVE', 'ROTATE', 'SCALE'}:
             d['targets'] = [(lay.target, sorted(lay.target.selected())) for lay in lays
                             if lay.data.sel and lay.target.editable()]
@@ -687,14 +741,14 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             if sp < avg * 0.01:
                 sp = 0.0
             core.set_speed(d['target'], d['frame'], sp, 'OUT' if single else 'BOTH')
-            S.message = f"{sp * d['unit']:.2f} m/s" + ("  (outgoing)" if single else "")
+            S.message = f"{sp * d['unit']:.2f}{d['name']}" + ("  (outgoing)" if single else "")
         elif kind == 'HANDLE':
             t = d['target']
             depth = Vector(d['depth'])
             a, b = (d['key_px'] + draw.stretch(p - d['key_px'], d['zoom'], back=True)
                     for p in (d['m0'], m))
             move = v.at_depth(b, depth) - v.at_depth(a, depth)
-            off = t.matrix().to_3x3().inverted_safe() @ (depth + move - d['origin'])
+            off = t.space().unbend(depth + move - d['origin'])
             core.set_handle(t, d['frame'], d['side'], off, single=single)
             S.message = "This side only" if single else "Alt: this side only"
         elif kind == 'SLIDE':
@@ -736,10 +790,17 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
             num = float(d['num'])
         except ValueError:
             num = None
-        axis = Vector([float(i == ax) for i in range(3)]) if ax is not None else None
-        S.axis = (tuple(pivot), tuple(axis)) if axis else None
+        axes = d.get('axes') or Matrix.Identity(3)       # rotations use the owner's own axes
+        axis = Vector(axes[ax]) if ax is not None else None
+        S.axis = (tuple(d.get('pivot', pivot)), tuple(axis)) if axis else None
         name = "" if ax is None else " along " + "XYZ"[ax]
-        if kind == 'MOVE':
+        swing = None
+        if kind == 'MOVE' and 'pivot' in d:
+            swing = self.swing(event, v, m, axis, num)
+            X = Matrix.Translation(v.at_depth(m, pivot) - v.at_depth(d['m0'], pivot))
+            S.message = f"Rotate{name.replace('along', 'around own')}  " \
+                        f"{math.degrees(swing.angle):.1f} deg"
+        elif kind == 'MOVE':
             if axis:
                 def on_axis(co):
                     o, r = v.ray(co)
@@ -771,6 +832,7 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 if num is not None:
                     ang = math.radians(num)
                 R = Matrix.Rotation(ang, 4, about)
+                swing = R.to_quaternion()
                 S.message = f"Rotate{name}  {math.degrees(ang):.1f} deg"
             else:
                 k = np.hypot(*b) / max(np.hypot(*a), 1.0)
@@ -782,6 +844,9 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                 S.message = f"Scale{name}  {k:.3f}"
             X = Matrix.Translation(pivot) @ R @ Matrix.Translation(-pivot)
         for t, frames in d['targets']:
+            if t.turns:
+                self.turn(t, frames, swing, X)
+                continue
             M = t.matrix()
             L = M.inverted_safe() @ X @ M           # the same transform in channel space
             L3 = L.to_3x3()
@@ -798,6 +863,52 @@ class DEKIFLOW_OT_edit(bpy.types.Operator):
                     k.co = (k.co.x, q[i])
                     k.handle_left = (lx, q[i] + hl[i])
                     k.handle_right = (rx, q[i] + hr[i])
+
+    def swing(self, event, v, m, axis, num):
+        """World rotation that brings the grabbed tip under the mouse."""
+        d = self.drag
+        pivot, tip = d['pivot'], Vector(d['depth'])
+        a = tip - pivot
+        b = a + v.at_depth(m, tip) - v.at_depth(d['m0'], tip)
+        if axis:
+            reach = a.length
+            a, b = a - axis * a.dot(axis), b - axis * b.dot(axis)
+            if a.length < reach * 0.1:               # twisting: the tip itself does not move
+                ang = d['fine'][0] / draw.scale() * 0.01
+            else:
+                ang = math.atan2(a.cross(b).dot(axis), a.dot(b))
+        else:
+            q = a.rotation_difference(b)
+            axis, ang = q.to_axis_angle()
+            if ang < 1e-6:
+                axis = v.rv3d.view_rotation @ Vector((0, 0, 1))
+        if num is not None:
+            ang = math.radians(num)
+        elif event.ctrl:
+            ang = math.radians(round(math.degrees(ang) / 5) * 5)
+        return Quaternion(axis, ang)
+
+    @staticmethod
+    def turn(t, frames, swing, X):
+        """Rotate keys. Without a rotation of its own, `X` says where the first tip goes."""
+        sp = t.space()
+        fcs = [(fc.keyframe_points, core.key_frames(fc)) for fc in t.curves()]
+        for f in frames:
+            ks = [kps[int(np.abs(fr - f).argmin())] for kps, fr in fcs]
+            c = np.array([k.co.y for k in ks])
+            if swing is None:
+                tip = Vector(sp.world(c)[0])
+                pivot = Vector(sp.pivot)
+                swing = (tip - pivot).rotation_difference(X @ tip - pivot)
+            offs = [np.array([getattr(k, h).y for k in ks]) - c
+                    for h in ("handle_left", "handle_right")]
+            new, (hl, hr) = sp.turned(c, offs, swing, () if sp.mode == 'QUATERNION'
+                                      else t.locks())
+            for i, k in enumerate(ks):
+                lx, rx = k.handle_left.x, k.handle_right.x
+                k.co = (k.co.x, new[i])
+                k.handle_left = (lx, new[i] + hl[i])
+                k.handle_right = (rx, new[i] + hr[i])
 
     def apply_pad(self, context):
         n = 0

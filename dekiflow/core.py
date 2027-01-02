@@ -10,6 +10,8 @@ import math
 import bpy
 import numpy as np
 from mathutils import Matrix, Vector
+from . import space
+from .state import S
 
 EPS = 1e-3
 # Shortest handle when sliding a frame, as a fraction of the stretch. Shorter ones make the speed spike at the key.
@@ -35,13 +37,6 @@ def bag(idb, create=False):
                         return cb.fcurves
         return None
     return act.fcurves
-
-
-def find_fc(coll, path, index):
-    for fc in coll or ():
-        if fc.array_index == index and fc.data_path == path:
-            return fc
-    return None
 
 
 # Rigs have thousands of curves, so remember where each one sits in its collection.
@@ -180,8 +175,10 @@ def clamp_handles(p):
 # ------------------------------------------------------------------- targets
 
 class Target:
-    """An object or pose bone, held by name so undo cannot leave dangling pointers."""
+    """The location of an object or pose bone. Held by name, so undo cannot leave
+    dangling pointers."""
     __slots__ = ("obj_name", "bone")
+    turns = False                            # True for the rotation of something
 
     def __init__(self, obj_name, bone=""):
         self.obj_name, self.bone = obj_name, bone
@@ -203,11 +200,29 @@ class Target:
         o = self.obj
         return o.pose.bones.get(self.bone) if (o and self.bone and o.pose) else o
 
-    def path(self, prop="location"):
+    @property
+    def prop(self):
+        return "location", 3
+
+    def rest(self):
+        """Value of the channels that have no curve."""
+        return getattr(self.owner, self.prop[0])
+
+    def space(self):
+        return space.Place(self.matrix())
+
+    def path(self, prop=None):
+        prop = prop or self.prop[0]
         return self.owner.path_from_id(prop) if self.bone else prop
 
-    def curves(self, prop="location", n=3):
+    def unit(self, scene):
+        """Factor and name of the speed shown to the user."""
+        return speed_unit(scene), " m/s"
+
+    def curves(self, prop=None, n=None):
         o = self.obj
+        if prop is None:
+            prop, n = self.prop if o and self.owner else (None, 3)
         if o is None or self.owner is None:
             return [None] * n
         coll, path = bag(o), self.path(prop)
@@ -225,16 +240,16 @@ class Target:
         return out
 
     def full_curves(self):
-        """Location curves with all three axes present."""
+        """The curves, with every channel present."""
         fcs = self.curves()
         if None in fcs:
-            coll, path, own = bag(self.obj), self.path(), self.owner
+            coll, path, rest = bag(self.obj), self.path(), self.rest()
             first = next(iter(self.frames()), None)
-            for i in range(3):
+            for i in range(len(fcs)):
                 if fcs[i] is None:
                     fc = coll.new(path, index=i)
                     if first is not None:
-                        fc.keyframe_points.insert(first, own.location[i], options={'FAST'})
+                        fc.keyframe_points.insert(first, rest[i], options={'FAST'})
                         fc.update()
             fcs = self.curves()
         return fcs
@@ -308,8 +323,8 @@ class Target:
         return o.matrix_world @ o.matrix_basis.inverted_safe() @ delta
 
     def values(self, frame):
-        own = self.owner
-        return Vector([fc.evaluate(frame) if fc else own.location[i]
+        rest = self.rest()
+        return Vector([fc.evaluate(frame) if fc else rest[i]
                        for i, fc in enumerate(self.curves())])
 
     def ensure_key(self, frame):
@@ -327,30 +342,109 @@ class Target:
             o.update_tag(refresh={'TIME'})
 
 
-def gather_all(context, first_only=False):
-    """Selected targets that have location keys, active one first."""
+class Rotation(Target):
+    """The rotation of an object or pose bone, shown as the arc of its tip."""
+    __slots__ = ()
+    turns = True
+
+    @property
+    def id(self):
+        return (self.obj_name, self.bone, 'ROTATION')
+
+    @property
+    def prop(self):
+        return ("rotation_quaternion", 4) if self.owner.rotation_mode == 'QUATERNION' \
+            else ("rotation_euler", 3)
+
+    def unit(self, scene):
+        return math.degrees(scene.render.fps / scene.render.fps_base), "\u00b0/s"
+
+    def locks(self):
+        return tuple(self.owner.lock_rotation)
+
+    def space(self):
+        own, m = self.owner, self.matrix()
+        tip = S.tips.get(self.id, (1, (0.0, 1.0, 0.0)))[1]
+        size = getattr(getattr(bpy.context.scene, "dekiflow", None), "arc_size", 1.0)
+        delta = None
+        if not self.bone:
+            d = own.delta_rotation_quaternion if own.rotation_mode == 'QUATERNION' \
+                else own.delta_rotation_euler.to_quaternion()
+            delta = d.normalized() if abs(d.w) < 1 - 1e-12 else None
+        return space.Turn(m, m @ own.location, own.rotation_mode,
+                          [x * size for x in tip], delta)
+
+    def aim(self, values):
+        """Choose which tip draws the arc, from sampled channel values."""
+        own, held = self.owner, S.tips.get(self.id)
+        if S.dragging and held:
+            return
+        if self.bone:
+            size, first = own.bone.length, 1
+        else:
+            box = np.abs(np.array(own.bound_box) * np.array(own.scale)).max() \
+                if own.type not in {'CAMERA', 'LIGHT', 'EMPTY'} else 0.0
+            size, first = (float(box) * 1.15 if box > 1e-6 else 1.0), None
+        S.tips[self.id] = space.best_tip(space.rotations(values, own.rotation_mode), size,
+                                         held and held[0], first)
+
+
+def target(tid):
+    """Target from its id."""
+    return Rotation(*tid[:2]) if len(tid) > 2 else Target(*tid)
+
+
+def still(t):
+    """True if the keys of a target never change its value."""
+    return not any(np.ptp(_pairs(fc, name)[1::2]) > 1e-5 for fc in t.curves()
+                   if fc and len(fc.keyframe_points) for name in ("co", "handle_right"))
+
+
+def choose(name, bone, has, channel):
+    """The location or the rotation of something, whichever should be shown, or None."""
+    place, turn = Target(name, bone), Rotation(name, bone)
+    place = place if has(place) and place.has_keys() else None
+    turn = turn if turn.owner.rotation_mode != 'AXIS_ANGLE' and has(turn) and \
+        turn.has_keys() else None
+    if not (place and turn):
+        return place or turn
+    if channel != 'AUTO':
+        return turn if channel == 'ROTATION' else place
+    # Keyed on both: show what moves, and do not change our mind halfway through an edit.
+    turns = S.auto.get((name, bone)) if S.editing else None
+    if turns is None:
+        turns = still(place) and not still(turn)
+        if S.editing:
+            S.auto[(name, bone)] = turns
+    return turn if turns else place
+
+
+def gather_all(context, first_only=False, only=None):
+    """Selected targets that have keys, active one first. `only`: just this channel."""
+    cfg = getattr(context.scene, "dekiflow", None)
+    channel = only or (cfg.channel if cfg else 'AUTO')
     active, out, keyed = context.active_object, [], {}
 
-    def has_keys(owner, path):
-        name = owner.name
+    def has(t):
+        name = t.obj_name
         if name not in keyed:                # one pass per action, however many bones
-            coll = bag(owner)
-            keyed[name] = curve_index(owner, coll) if coll else ()
-        return path in keyed[name]
+            coll = bag(t.obj)
+            keyed[name] = curve_index(t.obj, coll) if coll else ()
+        return bool(keyed[name]) and t.path() in keyed[name]
     if context.mode == 'POSE':
         ab = context.active_pose_bone
         bones = sorted(context.selected_pose_bones or [], key=lambda b: b != ab)
         for b in bones:
-            t = Target(b.id_data.name, b.name)
-            if has_keys(b.id_data, b.path_from_id("location")) and t.has_keys():
+            t = choose(b.id_data.name, b.name, has, channel)
+            if t and only in {None, 'ROTATION' if t.turns else 'LOCATION'}:
                 out.append(t)
                 if first_only:
                     break
     elif context.mode == 'OBJECT':
         objs = [o for o in context.view_layer.objects if o.select_get()]
         for o in sorted(objs, key=lambda o: o != active):
-            t = Target(o.name)
-            if has_keys(o, "location") and t.has_keys():
+            t = choose(o.name, "", has, channel)
+            if t and only in {None, 'ROTATION' if t.turns else 'LOCATION'}:
                 out.append(t)
                 if first_only:
                     break
@@ -429,8 +523,9 @@ def read_seg(target, f0, f1):
     s = Seg()
     s.f0, s.f1 = f0, f1
     T = f1 - f0
-    P0, P1, D0, D1, X0, X1, W0, W1 = ([0.0] * 3 for _ in range(8))
-    for i, fc in enumerate(target.curves()):
+    fcs = target.curves()
+    P0, P1, D0, D1, X0, X1, W0, W1 = ([0.0] * len(fcs) for _ in range(8))
+    for i, fc in enumerate(fcs):
         k0, k1 = kp_at(fc, f0), kp_at(fc, f1)
         P0[i], P1[i] = k0.co.y, k1.co.y
         if k0.interpolation == 'BEZIER':
@@ -483,7 +578,7 @@ def finish_keys(target, frames):
 
 
 def add_key(target, frame):
-    """Add a key on every location axis without disturbing the motion."""
+    """Add a key on every channel without disturbing the motion."""
     fr = target.frames()
     i = int(np.searchsorted(fr, frame))
     if 0 < i < len(fr):
@@ -513,11 +608,12 @@ def speed_unit(scene):
 
 
 def set_speed(target, frame, speed, side='BOTH'):
-    """Set the speed (world units per frame) at a key. Shape is kept when possible."""
-    M = target.matrix().to_3x3()
+    """Set the speed (world units or radians per frame) at a key. Keeps the shape if possible."""
+    sp = target.space()
     prev, nxt = neighbours(target, frame)
     ins = read_seg(target, prev, frame) if prev is not None else None
     out = read_seg(target, frame, nxt) if nxt is not None else None
+    at = out.P0 if out else ins.P1
     # Direction to use when a side has no handle of its own.
     dirs = []
     for off, sgn in ((out and out.O0, 1), (ins and ins.O1, -1)):
@@ -525,17 +621,17 @@ def set_speed(target, frame, speed, side='BOTH'):
             dirs.append(off.normalized() * sgn)
     if not dirs:
         d = (out.P1 if out else ins.P1) - (ins.P0 if ins else out.P0)
-        dirs = [d.normalized() if d.length > 1e-7 else Vector((1, 0, 0))]
+        dirs = [d.normalized() if d.length > 1e-7 else Vector([1.0] + [0.0] * (len(d) - 1))]
 
     def solve(off, reach, other, sign, T):
         """-> new offset, new handle length (fraction of T)."""
-        w = (M @ off).length
+        w = sp.rate(at, off)
         if speed <= 1e-9:
-            return Vector((0, 0, 0)), max(reach, 1 / 3)
+            return off * 0.0, max(reach, 1 / 3)
         if w < 1e-7:
             d = dirs[0] * sign
             x = max(reach, 0.2)
-            return d * (speed * x * T / max((M @ d).length, 1e-9)), x
+            return d * (speed * x * T / max(sp.rate(at, d), 1e-9)), x
         x = w / speed / T
         c = min(max(x, 0.04), max(1 - other, 0.05))
         return (off * (speed * c * T / w) if abs(c - x) > 1e-9 else off), c
@@ -620,11 +716,10 @@ def slide_frame(target, f0, f1, frame, u):
     finish_keys(target, (f0, f1))
 
 
-def arc_table(s, M3, n=65):
-    """(u, normalised distance, total length) along a stretch, in world units."""
+def arc_table(s, gaps, n=65):
+    """(u, normalised distance, total length) along a stretch. `gaps` measures the steps."""
     u = np.linspace(0, 1, n)
-    p = s.pos(u) @ np.array(M3).T
-    d = np.concatenate(([0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))))
+    d = np.concatenate(([0], np.cumsum(gaps(s.pos(u)))))
     return u, (d / d[-1] if d[-1] > 1e-9 else u), float(d[-1])
 
 
@@ -642,14 +737,17 @@ def ease_segment(target, f0, f1, e, mode='SHAPE'):
     Straight stretches need no extra keys. Eases that overshoot leave the path anyway,
     so they always use the two existing keys.
     """
-    M3 = target.matrix().to_3x3()
+    size_of = target.space().flat
+
+    def gaps(p):
+        return size_of(np.diff(p, axis=0))
     s = read_seg(target, f0, f1)
-    u, d, L = arc_table(s, M3)
+    u, d, L = arc_table(s, gaps)
     if L < 1e-7:
         finish_keys(target, (f0, f1))
         return
     chord = s.P1 - s.P0
-    straight = (M3 @ chord).length > 0.9995 * L
+    straight = size_of(chord) > 0.9995 * L
     ex, ey = ease_xy(e)
     overshoot = ey.min() < -1e-4 or ey.max() > 1 + 1e-4
     overlap = e[0] > e[2] and mode == 'KEYS' and f1 - f0 >= 6
@@ -658,7 +756,7 @@ def ease_segment(target, f0, f1, e, mode='SHAPE'):
         d1 = -s.O1.normalized() if s.O1.length > 1e-7 else chord.normalized()
         if straight:
             d0 = d1 = chord.normalized()
-        size = L / max((M3 @ d0).length, 1e-9), L / max((M3 @ d1).length, 1e-9)
+        size = L / max(float(size_of(d0)), 1e-9), L / max(float(size_of(d1)), 1e-9)
         x1, x2 = min(max(e[0], 0.0), 1.0), min(max(e[2], 0.0), 1.0)
         y1, y2 = e[1], 1 - e[3]
         if x1 > x2:                          # handles overlap: shorten like Blender does
@@ -671,7 +769,7 @@ def ease_segment(target, f0, f1, e, mode='SHAPE'):
         return
     if straight:                             # a flat, evenly spaced line to cut up
         s.O0, s.O1 = chord / 3, -chord / 3
-        u, d, L = arc_table(s, M3)
+        u, d, L = arc_table(s, gaps)
     T_of_u = np.interp(d, np.maximum.accumulate(ey), ex)
     if mode == 'KEYS' and f1 - f0 >= 6:
         frames = [round(f0 + (f1 - f0) * k) for k in (0.25, 0.75)]
@@ -788,9 +886,9 @@ def shift_keys(target, frames, delta, others=False):
 def even_speed(target, frames, whole=False, others=True):
     """Retime inner keys so the whole run is covered at one speed. -> spread before/after."""
     fr = [f for f in target.frames() if frames[0] - EPS <= f <= frames[-1] + EPS]
-    M3 = target.matrix().to_3x3()
+    gaps = target.space().gaps
     segs = [read_seg(target, a, b) for a, b in zip(fr, fr[1:])]
-    tabs = [arc_table(s, M3) for s in segs]
+    tabs = [arc_table(s, gaps) for s in segs]
     L = np.array([t[2] for t in tabs])
     if L.sum() < 1e-7:
         return None
@@ -840,27 +938,22 @@ def gravity_arc(target, f0, f1, g_vec):
 # ----------------------------------------------------------------- sampling
 
 def sample(target, f0, f1, per_frame):
-    """-> frames, world positions, speed per interval (world units per frame)."""
+    """-> frames, world positions, speed per interval (world units or radians per frame)."""
     fr, loc = sample_local(target, f0, f1, per_frame)
-    return (fr, *to_world(target.matrix(), fr, loc))
-
-
-def to_world(matrix, fr, loc):
-    M = np.array(matrix)
-    pos = loc @ M[:3, :3].T + M[:3, 3]
-    return pos, np.linalg.norm(np.diff(pos, axis=0), axis=1) / np.maximum(np.diff(fr), 1e-9)
+    sp = target.space()
+    return fr, sp.world(loc), sp.gaps(loc) / np.maximum(np.diff(fr), 1e-9)
 
 
 def sample_local(target, f0, f1, per_frame):
-    """-> frames, location-channel values. Independent of parents and rig pose."""
+    """-> frames, channel values. Independent of parents and rig pose."""
     n = max(int(round((f1 - f0) * per_frame)), 1)
     fr = np.linspace(f0, f1, min(n, 4000) + 1)
-    own = target.owner
-    loc = np.empty((len(fr), 3))
+    rest, fcs = target.rest(), target.curves()
+    loc = np.empty((len(fr), len(fcs)))
     lst = fr.tolist()
-    for i, fc in enumerate(target.curves()):
+    for i, fc in enumerate(fcs):
         if fc is None:
-            loc[:, i] = own.location[i]
+            loc[:, i] = rest[i]
         else:
             ev = fc.evaluate
             loc[:, i] = [ev(f) for f in lst]
@@ -869,14 +962,15 @@ def sample_local(target, f0, f1, per_frame):
 
 def signature(target):
     """Changes whenever the curves do. Says nothing about parents or the rig pose."""
-    out, own = [], target.owner
+    out, rest = [], target.rest()
     for i, fc in enumerate(target.curves()):
         if fc is None:
-            out.append(own.location[i])
+            out.append(rest[i])
             continue
         out.append(tuple(key_array(fc, name, kind).tobytes() if width == 1 else
                          _pairs(fc, name).tobytes() for name, kind, width in _WATCH))
         out.append(_modifiers(fc))
+    out.append(target.prop)
     return tuple(out)
 
 

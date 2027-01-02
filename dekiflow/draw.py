@@ -287,23 +287,25 @@ class CurveData:
         self.is_sel = np.array([k in self.sel for k in self.keys.tolist()], bool)
         self.frames, self.loc = core.sample_local(target, f0, f1, cfg.samples)
         self.dot_f = np.arange(math.ceil(f0 - 1e-3), math.floor(f1 + 1e-3) + 1, dtype=float)
+        if target.turns:
+            target.aim(self.loc)
         self._near_keys(target)
         self._handles(target)
 
     def _near_keys(self, target):
-        """Location just before, at and after every key."""
-        h, own = 0.002, target.owner
-        self.around = np.empty((3, len(self.keys), 3))
-        for i, fc in enumerate(target.curves()):
+        """Values just before, at and after every key."""
+        h, rest, fcs = target.space().step, target.rest(), target.curves()
+        self.around = np.empty((3, len(self.keys), len(fcs)))
+        for i, fc in enumerate(fcs):
             for j, off in enumerate((-h, 0.0, h)):
                 self.around[j, :, i] = [fc.evaluate(f + off) for f in self.keys.tolist()] \
-                    if fc else own.location[i]
+                    if fc else rest[i]
 
     def _handles(self, target):
-        """Location of every handle, and which sides can bend."""
-        n, own = len(self.all_keys), target.owner
-        base = np.tile(np.array(own.location, float), (n, 1))
-        off = np.zeros((2, n, 3))
+        """Offset of every handle, and which sides can bend."""
+        n = len(self.all_keys)
+        base = np.tile(np.array(target.rest(), float), (n, 1))
+        off = np.zeros((2, *base.shape))
         bez = np.zeros((2, n), bool)
         linear, bezier = (core.enum_value("interpolation", k) for k in ('LINEAR', 'BEZIER'))
         for ax, fc in enumerate(target.curves()):
@@ -329,17 +331,18 @@ class CurveData:
             bez[1, idx] |= is_b
             bez[0, idx[1:]] |= is_b[:-1]
         bez[0, 0] = bez[1, -1] = False
-        self.grip_loc, self.bends = base + off, bez
+        self.base, self.off, self.bends = base, off, bez
 
 
 class PathData:
     """Everything about one path that does not depend on the view."""
 
-    def __init__(self, c, matrix):
+    def __init__(self, c, space):
+        self.space = space
         self.keys, self.all_keys, self.sel, self.is_sel = c.keys, c.all_keys, c.sel, c.is_sel
         self.f0, self.f1, self.frames, self.dot_f = c.f0, c.f1, c.frames, c.dot_f
-        self.pos, self.v = core.to_world(matrix, c.frames, c.loc)
-        steps = np.linalg.norm(np.diff(self.pos, axis=0), axis=1)
+        self.pos, steps = space.world(c.loc), space.gaps(c.loc)
+        self.v = steps / np.maximum(np.diff(c.frames), 1e-9)
         self.length = float(steps.sum())
         self.avg = self.length / (self.f1 - self.f0)
         vv = np.concatenate((self.v[:1], (self.v[1:] + self.v[:-1]) / 2, self.v[-1:]))
@@ -347,15 +350,16 @@ class PathData:
         self.colors = speed_colors(vv, self.avg)
         self.dot_p = self.at(self.dot_f)
         self.key_p = self.at(self.keys)
-        M = np.array(matrix)
-        self.key_v = self._speeds(c, M)
+        self.key_v = self._speeds(c, space)
         self.key_tint = speed_colors(
             [max([x for x in p if x is not None] or [0]) for p in self.key_v], self.avg)
         # [(key index, side, world position)] for every side that can bend
-        world = c.grip_loc @ M[:3, :3].T + M[:3, 3]
+        # Rotations have none: a tip on a sphere cannot be pulled towards a handle.
+        bends = c.bends if space.pivot is None else np.zeros_like(c.bends)
+        world = [space.grips(c.base, off) for off in c.off] if bends.any() else None
         first = int(np.searchsorted(self.all_keys, self.keys[0] - 1e-3)) if len(self.keys) else 0
-        self.handles = [(i, side, world[s, first + i]) for i in range(len(self.keys))
-                        for s, side in ((0, 'IN'), (1, 'OUT')) if c.bends[s, first + i]]
+        self.handles = [(i, side, world[s][first + i]) for i in range(len(self.keys))
+                        for s, side in ((0, 'IN'), (1, 'OUT')) if bends[s, first + i]]
         # Selected keys show handles, and so do both ends of the path. Showing them all
         # would cover the frame dots.
         ends = (self.all_keys[0], self.all_keys[-1])
@@ -366,17 +370,17 @@ class PathData:
     def at(self, frames):
         return np.stack([np.interp(frames, self.frames, self.pos[:, i]) for i in range(3)], 1)
 
-    def _speeds(self, c, M):
+    def _speeds(self, c, space):
         """Speed arriving at and leaving every key."""
         first, last, val = self.all_keys[0], self.all_keys[-1], c.around
-        inn = np.linalg.norm((val[1] - val[0]) @ M[:3, :3].T, axis=1) / 0.002
-        out = np.linalg.norm((val[2] - val[1]) @ M[:3, :3].T, axis=1) / 0.002
+        inn = space.between(val[0], val[1]) / space.step
+        out = space.between(val[1], val[2]) / space.step
         return [(float(a) if f > first + 1e-3 else None, float(b) if f < last - 1e-3 else None)
                 for f, a, b in zip(self.keys, inn, out)]
 
     def texts(self, unit):
         if not self._texts or self._texts[0] != unit:
-            self._texts = (unit, [key_label(p, unit) for p in self.key_v])
+            self._texts = (unit, [key_label(p, *unit) for p in self.key_v])
         return self._texts[1]
 
 
@@ -384,32 +388,36 @@ def path_data(target, scene, cfg):
     """The path of a target, or None while it has no keys."""
     sig = (core.signature(target), cfg.samples, cfg.use_range,
            (scene.frame_current, cfg.range_before, cfg.range_after) if cfg.use_range else None)
-    matrix = target.matrix()
-    world = tuple(tuple(r) for r in matrix)
     hit = S.path_cache.get(target.id)
     if hit and hit[0] == sig:
-        if hit[2] == world:
+        world = target.space()
+        if hit[2] == world.key:
             return hit[3]
         curves = hit[1]                      # only the parent or the rig moved
     elif not target.has_keys():
         return None
     else:
         curves = CurveData(target, scene, cfg)
-    data = PathData(curves, matrix)
-    S.path_cache[target.id] = (sig, curves, world, data)
+        world = target.space()
+    data = PathData(curves, world)
+    S.path_cache[target.id] = (sig, curves, world.key, data)
     return data
 
 
-def fmt_speed(v, unit):
+def fmt_speed(v, unit, name=""):
     v *= unit
+    if name == "\u00b0/s":                      # curves are too coarse for tiny angles
+        return "0" if v < 0.3 else f"{v:.0f}" if v >= 10 else f"{v:.1f}"
     return f"{v:.0f}" if v >= 100 else f"{v:.1f}" if v >= 10 else f"{v:.2f}"
 
 
-def key_label(pair, unit):
+def key_label(pair, unit, name=" m/s"):
     a, b = pair
-    if a is None or b is None or abs(a - b) <= 0.02 * max(a, b, 1e-6):
-        return fmt_speed(b if b is not None else (a or 0.0), unit) + " m/s"
-    return f"{fmt_speed(a, unit)} > {fmt_speed(b, unit)} m/s"
+    if a is not None and b is not None and abs(a - b) > 0.02 * max(a, b, 1e-6):
+        one, two = fmt_speed(a, unit, name), fmt_speed(b, unit, name)
+        if one != two:
+            return f"{one} > {two}{name}"
+    return fmt_speed(b if b is not None else (a or 0.0), unit, name) + name
 
 
 def stretch(v, zoom, back=False):
@@ -440,9 +448,12 @@ class Layout:
         self.path = project(region, rv3d, data.pos)
         self.dots = project(region, rv3d, data.dot_p)
         self.keys = project(region, rv3d, data.key_p)
+        # Where a rotation turns around; None for a path in space.
+        self.pivot = None if data.space.pivot is None else \
+            project(region, rv3d, [data.space.pivot])[0]
         self.labels = []
         if cfg.show_labels:
-            self._place_labels(region, core.speed_unit(scene))
+            self._place_labels(region, target.unit(scene))
         self.label_box = np.array([r for _i, r, _s in self.labels], float).reshape(-1, 4)
         self.handles = []            # (key index, side, pixel, world, is stub, zoom)
         if cfg.show_handles:
@@ -593,7 +604,7 @@ def layout(target, data, region, rv3d, cfg, scene):
     """The Layout for this view, kept until the path, the view or a setting changes."""
     key = (target.id, region.as_pointer())
     token = (data, tuple(tuple(r) for r in rv3d.perspective_matrix), region.width, region.height,
-             scale(), core.speed_unit(scene), cfg.show_labels, cfg.show_handles, S.grip)
+             scale(), target.unit(scene), cfg.show_labels, cfg.show_handles, S.grip)
     hit = S.layout_cache.get(key)
     if hit and hit[0] == token:
         return hit[1]
@@ -606,7 +617,7 @@ def layout(target, data, region, rv3d, cfg, scene):
 
 def active_key(layouts):
     """The one selected key that carries the axis arrows."""
-    found = [(ti, int(i)) for ti, lay in enumerate(layouts)
+    found = [(ti, int(i)) for ti, lay in enumerate(layouts) if lay.pivot is None
              for i in np.flatnonzero(lay.data.is_sel)[:2]]
     return found[0] if len(found) == 1 else None
 
@@ -682,11 +693,17 @@ def pad_parts(region):
 
 # -------------------------------------------------------------------- drawing
 
+def hidden(context, cfg):
+    """True while the animation plays and the user asked for a clean view."""
+    return cfg.hide_playing and context.screen is not None and context.screen.is_animation_playing
+
+
 def _config(context):
     sc = context.scene
     cfg = getattr(sc, "dekiflow", None)
     sp = context.space_data
-    if not cfg or not cfg.enabled or not sp or not sp.overlay.show_overlays:
+    if not cfg or not cfg.enabled or not sp or not sp.overlay.show_overlays or \
+            hidden(context, cfg):
         return None
     return cfg
 
@@ -767,6 +784,8 @@ def draw_2d():
         show(cached(('path', ti), region, (lay, look, on), lambda: _path(lay, cfg, on, u)))
         if d.f0 <= now <= d.f1:
             p = project(region, rv3d, d.at(np.array([now])))[0]
+            if lay.pivot is not None:
+                sh.line((lay.pivot, p), 2 * u, (1, 1, 1, 0.55))
             sh.circles([p], 11 * u, (1, 1, 1, 0.16), 24)
             if not S.editing:
                 sh.circles([p], 4 * u, (1, 1, 1, 0.95))
@@ -818,6 +837,11 @@ def _path(lay, cfg, hover, u):
     if on == 'SEG':
         m = (d.frames >= hover[2] - 1e-3) & (d.frames <= hover[3] + 1e-3)
         sh.line(lay.path[m], (cfg.width + 5) * u, (1, 1, 1, 0.22))
+    if lay.pivot is not None:                          # spokes, so the arc reads as a turn
+        far = np.repeat(lay.pivot[None], len(lay.keys), 0)
+        tint = np.tile((1, 1, 1, 0.16), (len(far), 1))
+        sh.segments(far, lay.keys, 1.2 * u, tint, tint)
+        sh.circles([lay.pivot], 3.4 * u, (1, 1, 1, 0.5), 16)
     if cfg.show_arrows:
         _arrows(sh, lay, u)
     if cfg.show_dots:
@@ -915,11 +939,12 @@ def _graph(context, region, lay, u):
         x, sh = gx0 + (now - d.f0) / (d.f1 - d.f0) * (gx1 - gx0), Shapes()
         sh.line(((x, gy0), (x, gy1 + 4 * u)), 1.5 * u, (1, 1, 1, 0.85))
         sh.flush()
-    unit = core.speed_unit(context.scene)
+    unit, name = lay.target.unit(context.scene)
     text(x0 + 10 * u, y1 - 16 * u, lay.target.label[:22], 11, TEXT)
     peak = float(d.vert_v.max())
     text(x1 - 10 * u, y1 - 16 * u,
-         f"avg {fmt_speed(d.avg, unit)}   peak {fmt_speed(peak, unit)} m/s", 10, MUTED, 'RIGHT')
+         f"avg {fmt_speed(d.avg, unit, name)}   peak {fmt_speed(peak, unit, name)}{name}",
+         10, MUTED, 'RIGHT')
 
 
 def _curve(d, rect, u):

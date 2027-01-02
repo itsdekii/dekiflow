@@ -24,6 +24,14 @@ class DekiflowSettings(PropertyGroup):
     scope: EnumProperty(name="Paths", default='ACTIVE', update=_redraw, items=[
         ('ACTIVE', "Active", "Show and edit only the active object or bone"),
         ('SELECTED', "All Selected", "Show and edit every selected object or bone together")])
+    channel: EnumProperty(name="Show", default='AUTO', update=_redraw, items=[
+        ('AUTO', "Auto", "Position if it moves, otherwise rotation"),
+        ('LOCATION', "Position", "Prefer the path of the position"),
+        ('ROTATION', "Rotation", "Prefer the arc that the tip draws while rotating")])
+    arc_size: FloatProperty(name="Arc Size", default=1.0, min=0.1, soft_max=5.0, max=100.0,
+                            update=_redraw,
+                            description="How far from the pivot the rotation arc is drawn. "
+                                        "Larger arcs make small rotations easier to edit")
     color_mode: EnumProperty(name="Color", update=_redraw, items=[
         ('SPEED', "Speed", "Blue is slow, green is this path's average, red is twice as fast"),
         ('SINGLE', "Single", "One colour")])
@@ -38,6 +46,9 @@ class DekiflowSettings(PropertyGroup):
     show_handles: BoolProperty(name="Handles", default=True, update=_redraw)
     show_labels: BoolProperty(name="Speed Labels", default=True, update=_redraw)
     show_arrows: BoolProperty(name="Arrows", default=False, update=_redraw)
+    hide_playing: BoolProperty(name="Hide While Playing", default=False, update=_redraw,
+                               description="Hide paths, ghosts and labels during playback. They "
+                                           "come back when it stops")
     show_graph: BoolProperty(name="Speed Graph", default=True, update=_redraw,
                              description="Speed over time in the corner of the viewport. "
                                          "Drag in it to scrub while editing")
@@ -47,7 +58,8 @@ class DekiflowSettings(PropertyGroup):
     range_after: IntProperty(name="After", default=24, min=1, update=_redraw)
     move_others: BoolProperty(
         name="Wheel Moves Other Channels", default=True,
-        description="Keep rotation and scale keys together with the location key you move in time")
+        description="Keep the other channels keyed on that frame together with the key you "
+                    "move in time")
     ghosts: BoolProperty(name="Speed Ghosts", default=False, update=_style,
                          description="Copies along the path, coloured by speed. Never rendered")
     ghost_style: EnumProperty(name="Style", update=_style, items=[
@@ -96,10 +108,10 @@ class DEKIFLOW_PT_main(_Panel, Panel):
             box = lay.box().column(align=True)
             if o and o.type == 'ARMATURE' and context.mode == 'OBJECT':
                 box.label(text="Enter Pose Mode and select", icon='INFO')
-                box.label(text="bones with location keys")
+                box.label(text="bones with keys")
             else:
                 box.label(text="Select something with", icon='INFO')
-                box.label(text="location keys")
+                box.label(text="position or rotation keys")
         cfg = context.scene.dekiflow
         many = len(context.selected_pose_bones or ()) if context.mode == 'POSE' else \
             len(context.selected_objects)
@@ -107,6 +119,10 @@ class DEKIFLOW_PT_main(_Panel, Panel):
             lay.row().prop(cfg, "scope", expand=True)
             if cfg.scope == 'ACTIVE':
                 lay.label(text=ts[0].label, icon='BONE_DATA' if ts[0].bone else 'OBJECT_DATA')
+        if ts:
+            lay.row().prop(cfg, "channel", expand=True)
+            if ts[0].turns:
+                lay.prop(cfg, "arc_size", slider=True)
         row = lay.row()
         row.scale_y = 1.7
         row.alert = S.editing
@@ -190,6 +206,7 @@ class DEKIFLOW_PT_display(_Panel, Panel):
         for p in ("show_dots", "show_handles", "show_labels", "show_arrows", "show_graph",
                   "glow", "in_front"):
             g.prop(cfg, p)
+        lay.prop(cfg, "hide_playing")
         lay.prop(cfg, "use_range")
         if cfg.use_range:
             row = lay.row(align=True)

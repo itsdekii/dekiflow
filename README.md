@@ -20,7 +20,7 @@ Dekiflow draws the motion of your object as a path you can grab. Drag a key, a h
 
 1. Download `dekiflow-x.y.z.zip` from the [latest release](https://github.com/itsdekii/dekiflow/releases/latest). Do not unzip it.
 2. In Blender, open **Edit > Preferences > Get Extensions**, click the arrow in the top right and choose **Install from Disk**.
-3. Select something with Location keys, press **N**, open the **Dekiflow** tab and click **Edit Path**.
+3. Select something with Location or Rotation keys, press **N**, open the **Dekiflow** tab and click **Edit Path**.
 
 A short tour opens the first time, in English or Spanish. The **?** button in the panel shows it again.
 
@@ -47,7 +47,7 @@ While **Edit Path** is on. The bar at the bottom of the viewport always shows wh
 | **Path** | Right-click: timing menu · `Ctrl`+click: add a key |
 | **Empty space** | Drag: box select · click another animated object: switch to it |
 | **Speed graph** | Drag: scrub |
-| **Keyboard** | `G` `R` `S` with `X` `Y` `Z` and numbers · `A` all · `X` delete · `E` Ease Pad · `Esc` finish |
+| **Keyboard** | `G` `R` `S` with `X` `Y` `Z` and numbers · `A` all · `X` delete · `E` Ease Pad · `Q` position / rotation · `Esc` finish |
 
 ## Tools
 
@@ -57,6 +57,7 @@ While **Edit Path** is on. The bar at the bottom of the viewport always shows wh
 - **Ease library** has 34 eases, including Bounce and Elastic, plus your own presets. *Extra Keys for Precision* follows an ease closely on curved paths by adding two keys per stretch.
 - **Face Travel Direction** points the object where it is going, can bank into turns, and realigns when you edit the path. Click again to get the original rotation back.
 - **Speed Ghosts** draw copies along the path, colored by speed. They are never rendered.
+- **Hide While Playing** (in Display) clears the view during playback and brings the path back when it stops.
 - **Trace Other Bones** shows the real arc of bones without Location keys. View only.
 
 The ease library is also in the sidebar of the Graph Editor, where it works on any curve.
@@ -64,7 +65,7 @@ The ease library is also in the sidebar of the Graph Editor, where it works on a
 ## Good to know
 
 - With several things selected, only the active one is shown and edited. Pick **All Selected** at the top of the panel to work on them together.
-- Dekiflow edits **Location** keys. Constraints and IK are not solved for you.
+- Dekiflow edits **Location** and **Rotation** keys (Euler and Quaternion, not Axis Angle). A rotation is shown as the arc of the tip, without handles, and speeds are in °/s. Gravity Arc is for positions only. Constraints and IK are not solved for you.
 - **Update Rig Ghosts** steps through the frame range, so poses you have not keyed are lost, just like when you change frame. While rig ghosts or traces are showing, this also happens after each edit unless you turn off **Update After Edits**.
 - If the parent is animated, the path is drawn relative to where the parent is on the current frame.
 - Written for Blender 4.2 and newer; tested so far on Blender 5.3.1 for Windows. Reports from other versions are welcome in [Issues](https://github.com/itsdekii/dekiflow/issues).

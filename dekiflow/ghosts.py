@@ -78,8 +78,7 @@ def basis_at(o, frame, curves):
         rot = Quaternion(a[1:], a[0])
     else:
         e = val("rotation_euler", 3, o.rotation_euler)
-        rot = Euler([a + b for a, b in zip(e, o.delta_rotation_euler)],
-                    o.rotation_mode).to_quaternion()
+        rot = o.delta_rotation_euler.to_quaternion() @ Euler(e, o.rotation_mode).to_quaternion()
     sca = Vector(val("scale", 3, o.scale)) * o.delta_scale
     return Matrix.LocRotScale(loc, rot, sca)
 
@@ -146,14 +145,15 @@ def bake(context, cfg):
     S.ghosts.clear()
     S.traces.clear()
     scene, active = context.scene, context.active_object
-    jobs = {}                                # object name -> (meshes, tracked bone name)
+    jobs = {}                                # object name -> (meshes, tracked bone, its point)
     if cfg.ghosts:
         for t in core.gather(context)[:4]:
             if is_simple(t):
                 continue
             o = t.obj
             meshes = rig_meshes(o) if o.type == 'ARMATURE' else [o]
-            jobs.setdefault(o.name, ([m.name for m in meshes], t.bone))
+            tip = S.tips.get(t.id, (0, (0, 0, 0)))[1] if t.turns else (0, 0, 0)
+            jobs.setdefault(o.name, ([m.name for m in meshes], t.bone, Vector(tip)))
     trace = []
     if cfg.trace and context.mode == 'POSE':
         moving = {t.id for t in core.gather_all(context)}
@@ -185,10 +185,9 @@ def bake(context, cfg):
                 paths[(on, bn)].append(ob.matrix_world @ (pb.tail if cfg.trace_tail else pb.head))
             if not ghost or count > MAX_VERTS:
                 continue
-            for name, (meshes, bone) in jobs.items():
+            for name, (meshes, bone, tip) in jobs.items():
                 ob = bpy.data.objects[name]
-                at = ob.matrix_world @ ob.pose.bones[bone].head if bone else \
-                    ob.matrix_world.translation.copy()
+                at = ob.matrix_world @ (ob.pose.bones[bone].matrix @ tip if bone else tip)
                 for m in meshes:
                     mo = bpy.data.objects[m]
                     arr = mesh_arrays(mo, dg)

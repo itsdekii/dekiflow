@@ -23,6 +23,8 @@ class State:
         self.path_cache = {}
         self.layout_cache = {}   # (target id, region) -> (what it depends on, Layout)
         self.gpu_cache = {}      # (name, region) -> (what it depends on, ready to draw)
+        self.tips = {}           # rotation id -> (own axis, offset) of the tip that draws the arc
+        self.auto = {}           # (object, bone) -> shows its rotation, while editing
         self.ghosts = {}         # target id -> list of ghost batches
         self.traces = {}         # target id -> (frames, positions)
         self.mesh_cache = {}

@@ -57,7 +57,7 @@ def after_edit(context):
     cfg = context.scene.dekiflow
     for t in core.gather(context):
         o = t.obj
-        if not t.bone and FACE_PROP in o:
+        if not t.bone and not t.turns and FACE_PROP in o:
             data = json.loads(o[FACE_PROP])
             if data.get("live"):
                 apply_facing(context, o, data["opts"])
@@ -279,6 +279,9 @@ class DEKIFLOW_OT_gravity(_Tool, Operator):
         work = segments(context, self.from_menu)
         if not work:
             return self.fail("Select two or more neighbouring keys on the path")
+        work = [(t, segs) for t, segs in work if not t.turns]
+        if not work:
+            return self.fail("Gravity Arc works on position, not on rotation")
         for t, segs in work:
             for a, b in segs:
                 core.gravity_arc(t, a, b, g)
@@ -414,10 +417,10 @@ class DEKIFLOW_OT_face(_Tool, Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and bool(core.gather_all(context))
+        return context.mode == 'OBJECT' and bool(core.gather_all(context, only='LOCATION'))
 
     def execute(self, context):
-        objs = [t.obj for t in core.gather_all(context) if t.editable()]
+        objs = [t.obj for t in core.gather_all(context, only='LOCATION') if t.editable()]
         on = [o for o in objs if FACE_PROP in o]
         if on:
             for o in on:
@@ -462,7 +465,7 @@ class DEKIFLOW_OT_refresh(Operator):
 class DEKIFLOW_OT_select_all(_Tool, Operator):
     bl_idname = "dekiflow.select_all"
     bl_label = "Select All Keys"
-    bl_description = "Select every location key on the visible paths"
+    bl_description = "Select every key on the visible paths"
 
     def execute(self, context):
         for t in core.gather(context):

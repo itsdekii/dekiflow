@@ -10,7 +10,7 @@ import types
 
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Euler, Quaternion, Vector
 
 # Load core.py alone, without registering the add-on.
 pkg = types.ModuleType("dekiflow")
@@ -128,5 +128,124 @@ _, t = make()
 check("keys stop at their neighbours", math.isclose(core.shift_keys(t, [20], 100), 19))
 
 print(f"{len(FAILED)} failed" if FAILED else "all passed")
+# ---------------------------------------------------------------- rotations
+
+def spinner(mode, bone=False, tilt=True):
+    """Something with four rotation keys, under a rotated and scaled parent."""
+    if bone:
+        bpy.ops.object.armature_add(enter_editmode=True)
+        arm = bpy.context.object
+        root = arm.data.edit_bones[0]
+        child = arm.data.edit_bones.new("Child")
+        child.parent, child.head, child.tail = root, root.tail, (0.6, 0.3, 1.4)
+        child.roll = 0.7
+        bpy.ops.object.mode_set(mode='POSE')
+        arm.rotation_euler, arm.scale = (0.3, 0.2, 1), (1.5, 1.5, 1.5)
+        own = arm.pose.bones["Child"]
+        arm.pose.bones[0].rotation_mode = 'XYZ'
+        arm.pose.bones[0].rotation_euler = (0.2, 0.4, 0.1)
+        t = core.Rotation(arm.name, "Child")
+    else:
+        bpy.ops.object.empty_add(rotation=(0.4, 0.2, 0.9))
+        parent = bpy.context.object
+        bpy.ops.mesh.primitive_cube_add()
+        own = bpy.context.object
+        own.parent, own.location = parent, (1, 2, 3)
+        if tilt:
+            own.delta_rotation_euler = (0.2, -0.1, 0.3)
+            own.delta_rotation_quaternion = Euler((0.2, -0.1, 0.3)).to_quaternion()
+        t = core.Rotation(own.name)
+    own.rotation_mode = mode
+    q = mode == 'QUATERNION'
+    for frame, e in ((1, (0, 0, 0)), (20, (0.5, 0.3, 1)), (40, (1, -0.4, 2)), (50, (0.2, 0, 1.2))):
+        if q:
+            own.rotation_quaternion = Euler(e).to_quaternion()
+        else:
+            own.rotation_euler = e
+        own.keyframe_insert("rotation_quaternion" if q else "rotation_euler", frame=frame)
+    bpy.context.view_layer.update()
+    t.aim(core.sample_local(t, 1, 50, 2)[1])
+    return own, t
+
+
+def done():
+    if bpy.context.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def tip_error(t):
+    """Distance between our arc and where Blender really puts the tip."""
+    worst = 0.0
+    for f in (1, 9, 20, 33, 47):
+        bpy.context.scene.frame_set(f)
+        sp, own = t.space(), t.owner
+        M = t.obj.matrix_world @ own.matrix if t.bone else own.matrix_world
+        worst = max(worst, (M @ Vector(sp.tip) - Vector(sp.world(np.array([t.values(f)]))[0])).length)
+    return worst
+
+
+for mode in ('XYZ', 'ZYX', 'YXZ', 'XZY', 'QUATERNION'):
+    for bone in (False, True):
+        tag = f"{'bone' if bone else 'object'} {mode}"
+        own, t = spinner(mode, bone)
+        err = tip_error(t)
+        check(f"arc follows Blender: {tag}", err < 1e-4, err)
+        # Speed in the label = speed measured around the key
+        core.set_speed(t, 20, 0.03)
+        sp, h = t.space(), 0.01
+        ch = [np.array([t.values(20 + d)]) for d in (-h, 0, h)]
+        v = [float(sp.between(a, b)[0]) / h for a, b in zip(ch, ch[1:])]
+        check(f"set speed: {tag}", all(abs(x - 0.03) < 0.0015 for x in v), v)
+        # Turning a key moves its tip with the turn, and the handles come along
+        c = np.array(t.values(40))
+        off = core.read_seg(t, 20, 40).O1
+        swing = Quaternion((0.3, 0.5, 0.8), 0.6)
+        new, (o2,) = sp.turned(c, [np.array(off)], swing)
+        a, b = Vector(sp.world(c)[0] - sp.pivot), Vector(sp.world(new)[0] - sp.pivot)
+        check(f"turn a key: {tag}", (swing @ a - b).length < 1e-5, (swing @ a - b).length)
+        g0, g1 = Vector(sp.spin(c)[0] @ np.array(off)), Vector(sp.spin(new)[0] @ o2)
+        local = sp.parent.inverted() @ swing @ sp.parent
+        check(f"handles turn too: {tag}", (local @ g0 - g1).length < 1e-3 * max(g0.length, 1),
+              (local @ g0 - g1).length)
+        # Timing tools leave the arc alone
+        ref = core.sample(t, 1, 50, 40)[1]
+        core.ease_segment(t, 20, 40, (0.42, 0, 0.58, 1))
+        core.slide_frame(t, 20, 40, 30, 0.4)
+        dev = deviation(core.sample(t, 1, 50, 10)[1], ref)
+        check(f"timing keeps the arc: {tag}", dev < 2e-3, dev)
+        r = core.even_speed(t, [1, 20, 40, 50])
+        check(f"even speed: {tag}", r[1] < r[0] and r[1] < 0.12, r)
+        snap, sig = core.snapshot(t), core.signature(t)
+        t.ensure_key(5)
+        core.restore(t, snap)
+        t.update()
+        check(f"restore: {tag}", core.signature(t) == sig)
+        done()
+
+own, t = spinner('XYZ', tilt=False)
+sp = t.space()
+many = np.array((0.1, 0.0, math.radians(1100)))
+new, _ = sp.turned(many, [], sp.parent @ Quaternion((0, 0, 1), 0.2) @ sp.parent.inverted())
+check("extra turns survive", abs(new[2] - many[2] - 0.2) < 1e-3, new)
+new, _ = sp.turned(many, [], Quaternion((1, 2, 3), 0.5), (True, False, True))
+check("locked axes stay", new[0] == many[0] and new[2] == many[2] and new[1] != 0, new)
+
+# Which one is shown
+bpy.ops.mesh.primitive_cube_add()
+o = bpy.context.object
+for frame, z in ((1, 0), (30, 1)):
+    o.rotation_euler.z = z
+    o.keyframe_insert('rotation_euler', frame=frame)
+check("rotation only", [x.turns for x in core.gather_all(bpy.context)] == [True])
+check("only location asked", core.gather_all(bpy.context, only='LOCATION') == [])
+for frame in (1, 30):
+    o.keyframe_insert('location', frame=frame)
+check("still position, moving rotation", core.gather_all(bpy.context)[0].turns)
+o.location.x = 4
+o.keyframe_insert('location', frame=30)
+check("moving position wins", not core.gather_all(bpy.context)[0].turns)
+o.rotation_mode = 'AXIS_ANGLE'
+check("axis angle is left alone", not core.gather_all(bpy.context)[0].turns)
+
 if FAILED:
     raise SystemExit(1)

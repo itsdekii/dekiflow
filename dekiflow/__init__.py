@@ -3,7 +3,7 @@
 import bpy
 from bpy.app.handlers import persistent
 from . import core, draw, easing, edit, ops, tour, ui
-from .state import S
+from .state import S, redraw
 
 classes = (*ops.classes, edit.DEKIFLOW_OT_edit, tour.DEKIFLOW_OT_tour, *ui.classes)
 _handles = []
@@ -35,8 +35,14 @@ def _on_depsgraph(_scene, depsgraph):
                 del S.mesh_cache[key]
 
 
+@persistent
+def _on_play(*_args):
+    redraw()                                 # the path may hide during playback
+
+
 _HANDLERS = (("load_pre", _on_load), ("undo_post", _on_undo), ("redo_post", _on_undo),
-             ("depsgraph_update_post", _on_depsgraph))
+             ("depsgraph_update_post", _on_depsgraph),
+             ("animation_playback_pre", _on_play), ("animation_playback_post", _on_play))
 
 
 def register():
